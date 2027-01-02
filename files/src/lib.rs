@@ -11,6 +11,7 @@
 
 pub mod app;
 pub mod core;
+pub mod kept;
 pub mod kinds;
 pub mod listing;
 pub mod names;
@@ -20,7 +21,9 @@ pub mod places;
 pub mod programs;
 pub mod single;
 pub mod style;
+pub mod typed;
 pub mod types;
 pub mod view;
+pub mod watch;
 pub mod words;
 pub mod work;

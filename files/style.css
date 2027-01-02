@@ -54,6 +54,21 @@ window {
     padding: 0 8px;
 }
 
+/* A field beside the way, with the button that clears it. */
+#search,
+#path {
+    min-height: 32px;
+    border: 1px solid @control_border;
+    border-radius: 2px;
+    background-color: @field_bg;
+    padding: 0 9px;
+}
+
+#search:focus,
+#path:focus {
+    border-color: @accent;
+}
+
 /* The places. */
 #sidebar {
     background-color: @sidebar_bg;

@@ -11,7 +11,8 @@ use icedtea_ui::view::InboxSender;
 use jiff::Zoned;
 
 use crate::core::Msg;
-use crate::listing::{self, Entry, Failure, Folder, Names, Part, Sorting};
+use crate::listing::{self, Changes, Entry, Failure, Folder, Names, Order, Part};
+use crate::watch::{Brake, News, Watch};
 
 /// After how long the user is told that a place does not answer.
 pub const PATIENCE: Duration = Duration::from_secs(10);
@@ -28,12 +29,23 @@ const MOST: usize = 64;
 const MOST_OF_ONE: usize = 2;
 
 /// Reads and sorts folders for one window.
-#[derive(Clone)]
 pub struct Worker {
-    tx: InboxSender<Msg>,
-    runs: Runs,
+    reader: Reader,
     /// Who sorts folders again, if there could be one.
     sorts: Option<Sorts>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.reader.runs.close();
+    }
+}
+
+/// What each thread that reads has.
+#[derive(Clone)]
+struct Reader {
+    tx: InboxSender<Msg>,
+    runs: Runs,
 }
 
 /// A thread that reads a folder.
@@ -64,6 +76,8 @@ struct All {
     wanted: u64,
     next: u64,
     runs: Vec<Run>,
+    /// Of the folder that is shown, if it is watched.
+    watched: Option<Arc<Brake>>,
 }
 
 /// What is being read. A thread that waits for a disk cannot be ended, so none is started to wait
@@ -99,6 +113,9 @@ impl Runs {
     fn start(&self, number: u64, path: &Path, now: Instant) -> Start {
         let mut all = self.all();
         all.wanted = number;
+        if let Some(watched) = all.watched.take() {
+            watched.end();
+        }
         let is_stuck_at = |run: &Run, has_names| run.is_stuck(now) && run.has_names == has_names;
         let all = &mut *all;
         let mut of_it = all.runs.iter_mut().filter(|run| run.path == path);
@@ -161,6 +178,56 @@ impl Runs {
         })
     }
 
+    /// What is read by this number is watched from now on, unless it is not wanted any more.
+    fn watches(&self, number: u64, brake: &Arc<Brake>) -> bool {
+        let mut all = self.all();
+        let is_wanted = all.wanted == number;
+        if is_wanted {
+            all.watched = Some(Arc::clone(brake));
+        }
+        is_wanted
+    }
+
+    /// The thread `id` has to ask the disk again about some items of the folder it has read. While
+    /// it does it is one of these, so that others know if it hangs. `false` if nobody wants it.
+    fn looks_again(&self, id: u64, number: u64, path: &Path) -> bool {
+        let mut all = self.all();
+        let is_wanted = all.wanted == number;
+        if is_wanted {
+            all.runs.push(Run {
+                id,
+                path: path.to_path_buf(),
+                number,
+                heard: Instant::now(),
+                has_names: true,
+                is_brief: false,
+                is_due: false,
+            });
+        }
+        is_wanted
+    }
+
+    /// The thread `id` has nothing to ask the disk now, and is none of these. `false` if it is to
+    /// begin anew instead.
+    fn rests(&self, id: u64) -> bool {
+        let mut all = self.all();
+        let is_due = all.runs.iter().any(|run| run.id == id && run.is_due);
+        if !is_due {
+            all.runs.retain(|run| run.id != id);
+        }
+        !is_due
+    }
+
+    /// Nothing is wanted any more.
+    fn close(&self) {
+        let mut all = self.all();
+        // No folder has this number.
+        all.wanted = u64::MAX;
+        if let Some(watched) = all.watched.take() {
+            watched.end();
+        }
+    }
+
     /// The disk has answered the thread `id`. Is it to go on?
     fn goes_on(&self, id: u64) -> bool {
         let mut all = self.all();
@@ -193,18 +260,53 @@ impl Worker {
     #[must_use]
     pub fn new(tx: InboxSender<Msg>) -> Self {
         let sorts = sorts(tx.clone());
+        let runs = Runs::default();
         Self {
-            tx,
-            runs: Runs::default(),
+            reader: Reader { tx, runs },
             sorts: sorts
                 .inspect_err(|err| tracing::warn!(%err, "no thread to sort folders"))
                 .ok(),
         }
     }
 
-    /// Read the folder at `path` instead of any other that is being read. `known` is what was read
-    /// of it before.
-    pub fn list(&self, number: u64, path: PathBuf, sorting: Sorting, known: Option<Arc<Folder>>) {
+    /// Read the folder at `path` instead of any other that is being read, and tell of what changes
+    /// in it then. `known` is what was read of it before.
+    pub fn list(&self, number: u64, path: PathBuf, order: Order, known: Option<Arc<Folder>>) {
+        self.reader.list(number, path, order, known);
+    }
+
+    /// The user has seen what was told of last.
+    pub fn go_on(&self) {
+        if let Some(watched) = &self.reader.runs.all().watched {
+            watched.release();
+        }
+    }
+
+    /// Find out whether the folder that is watched is still the one at its path, and have it read
+    /// again if not.
+    pub fn look_again(&self) {
+        if let Some(watched) = &self.reader.runs.all().watched {
+            watched.ask();
+        }
+    }
+
+    /// Have `folder` as it is after `changes` in this order, instead of any that is still to be
+    /// made.
+    pub fn arrange(
+        &self,
+        number: u64,
+        folder: Arc<Folder>,
+        order: Order,
+        changes: Option<Arc<Changes>>,
+    ) {
+        if let Some(sorts) = &self.sorts {
+            let _ = sorts.send((number, folder, order, changes));
+        }
+    }
+}
+
+impl Reader {
+    fn list(&self, number: u64, path: PathBuf, order: Order, known: Option<Arc<Folder>>) {
         let id = match self.runs.start(number, &path, Instant::now()) {
             Start::Thread(id) => id,
             Start::Taken { is_stuck } => {
@@ -218,35 +320,43 @@ impl Worker {
             }
         };
         let ends = Ends(self.runs.clone(), id);
-        let worker = self.clone();
+        let reader = self.clone();
         let read = move || {
             let _ends = ends;
-            while let Some(round) = worker.runs.next(id) {
-                worker.read(id, &round, &path, sorting, known.as_deref());
+            let mut known = known;
+            while let Some(round) = reader.runs.next(id) {
+                let watch = reader.read(id, &round, &path, &order, known.as_deref());
+                // Of what it had the program keeps a part, and of the folder before nothing.
+                known = None;
+                heap::closed();
+                if let Some(watch) = watch
+                    && reader.runs.rests(id)
+                {
+                    reader.follow(id, round.number, &path, watch);
+                }
             }
-            // Of what it had the program keeps a part, and of the folder before nothing.
-            drop((path, known));
-            heap::closed();
         };
-        if let Err(err) = std::thread::Builder::new()
-            .name("files-list".into())
-            .spawn(read)
-        {
-            self.tell(
-                number,
-                Err(Failure::Refused(format!("No thread for it: {err}."))),
-            );
+        let thread = std::thread::Builder::new().name("files-list".into());
+        if let Err(err) = thread.spawn(read) {
+            let why = format!("No thread for it: {err}.");
+            self.tell(number, Err(Failure::Refused(why)));
         }
     }
 
+    /// What is returned is to be followed.
     fn read(
         &self,
         id: u64,
         &Round { number, is_brief }: &Round,
         path: &Path,
-        sorting: Sorting,
+        order: &Order,
         known: Option<&Folder>,
-    ) {
+    ) -> Option<Watch> {
+        let start = Instant::now();
+        // First, so that nothing is missed. If this hangs, so would all that comes after it.
+        let watch = Watch::on(path).inspect_err(|err| {
+            tracing::debug!(%err, "not told of what changes in a folder");
+        });
         let mut told = Told::at(Instant::now());
         let mut tell_count = |count: usize| {
             if told.is_due(count, Instant::now()) {
@@ -261,9 +371,11 @@ impl Worker {
             mut entries,
             is_cut,
         } = match names {
-            Ok(Some(names)) => names,
-            Ok(None) => return,
-            Err(failure) => return self.tell(number, Err(failure)),
+            Ok(names) => names?,
+            Err(failure) => {
+                self.tell(number, Err(failure));
+                return None;
+            }
         };
         self.runs.has_names(id);
         if let Some(known) = known {
@@ -271,7 +383,7 @@ impl Worker {
         }
         // What is there is told of before what may never answer is asked for.
         let tell_so_far = |entries: &[Entry]| {
-            let mut folder = Folder::new(entries.to_vec(), sorting);
+            let mut folder = Folder::new(entries.to_vec(), order.clone());
             (folder.is_whole, folder.is_cut) = (false, is_cut);
             self.tell(number, Ok(folder));
         };
@@ -282,22 +394,72 @@ impl Worker {
             tell_count(count);
             self.runs.goes_on(id)
         };
-        if listing::read_facts(path, &mut entries, Part::Near, &mut go_on).is_none() {
-            return;
-        }
+        listing::read_facts(path, &mut entries, Part::Near, &mut go_on)?;
         let has = |part: Part| entries.iter().any(|entry| part.has(entry));
         if has(Part::Near) && (has(Part::Far) || is_brief) {
             tell_so_far(&entries);
         }
         if is_brief {
             let _ = self.tx.send(Msg::Stuck(number));
-            return;
+            return None;
         }
-        if listing::read_facts(path, &mut entries, Part::Far, go_on).is_some() {
-            let mut folder = Folder::new(entries, sorting);
-            folder.is_cut = is_cut;
-            folder.free = listing::free(path);
-            self.tell(number, Ok(folder));
+        listing::read_facts(path, &mut entries, Part::Far, go_on)?;
+        let mut folder = Folder::new(entries, order.clone());
+        folder.is_cut = is_cut;
+        folder.free = listing::free(path);
+        let watch = watch.ok().map(|mut watch| {
+            watch.was_read_in(start.elapsed());
+            watch
+        });
+        folder.is_watched = watch.is_some() && !listing::is_shared(path);
+        // Before it is told of: the answer releases the brake.
+        let watch = watch.filter(|watch| self.runs.watches(number, &watch.brake()));
+        self.tell(number, Ok(folder));
+        watch
+    }
+
+    /// Tell of what changes in the folder at `path`, until nobody wants to know.
+    fn follow(&self, id: u64, number: u64, path: &Path, mut watch: Watch) {
+        while let Some(news) = watch.wait() {
+            if !self.runs.looks_again(id, number, path) {
+                return;
+            }
+            let changes = match news {
+                News::Asked if watch.is_at(path) => {
+                    if !self.runs.rests(id) {
+                        return;
+                    }
+                    // Nothing is told of that is to be seen first.
+                    watch.brake().release();
+                    continue;
+                }
+                News::Names(names, renamed) if watch.is_at(path) => {
+                    let go_on = || self.runs.goes_on(id);
+                    listing::read_again(path, names, go_on).map(|entries| {
+                        Some(Arc::new(Changes {
+                            entries,
+                            renamed,
+                            free: listing::free(path),
+                        }))
+                    })
+                }
+                _ => Some(None),
+            };
+            if !self.runs.rests(id) {
+                return;
+            }
+            let Some(changes) = changes else {
+                return;
+            };
+            let now = Zoned::now();
+            let msg = Msg::Changed {
+                number,
+                changes,
+                now,
+            };
+            if self.tx.send(msg).is_err() {
+                return;
+            }
         }
     }
 
@@ -308,26 +470,19 @@ impl Worker {
             now: Zoned::now(),
         });
     }
-
-    /// Have `folder` in this order, instead of any that is still to be made.
-    pub fn sort(&self, number: u64, folder: Arc<Folder>, sorting: Sorting) {
-        if let Some(sorts) = &self.sorts {
-            let _ = sorts.send((number, folder, sorting));
-        }
-    }
 }
 
-/// Folders to be sorted, each by its number.
-type Sorts = Sender<(u64, Arc<Folder>, Sorting)>;
+/// Folders to be arranged, each by its number.
+type Sorts = Sender<(u64, Arc<Folder>, Order, Option<Arc<Changes>>)>;
 
-/// Sort what is asked for, one at a time. It ends with the sender.
+/// Arrange what is asked for, one at a time. It ends with the sender.
 fn sorts(tx: InboxSender<Msg>) -> std::io::Result<Sorts> {
     let (ask, asked) = channel();
     let work = move || {
-        while let Some((number, folder, sorting)) = last(&asked) {
-            let folder: Arc<Folder> = folder;
-            let folder = Arc::new(folder.sorted(sorting));
-            let _ = tx.send(Msg::Sorted { number, folder });
+        while let Some((number, folder, order, changes)) = last(&asked) {
+            let (folder, changes): (Arc<Folder>, Option<Arc<Changes>>) = (folder, changes);
+            let folder = Arc::new(folder.arranged(order, changes.as_deref()));
+            let _ = tx.send(Msg::Arranged { number, folder });
             heap::closed();
         }
     };
@@ -367,7 +522,7 @@ impl Told {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::listing::{By, What};
+    use crate::listing::{By, Sorting, What};
     use icedtea_ui::view::Inbox;
 
     /// One place that does not answer takes one thread, and no other place is refused for it.
@@ -430,7 +585,7 @@ mod tests {
     }
 
     /// The window hears of each step once, and that there is still somebody, also if the number stays
-    /// the same: hidden names do not count, and later it is all of it each time.
+    /// the same: once the names are there it is all of them each time.
     // Mutation checks: tell of each multiple; do not mind the time.
     #[test]
     fn a_number_is_told_once() {
@@ -507,7 +662,7 @@ mod tests {
         for by in By::ALL {
             let (inbox, tx) = Inbox::new().expect("an inbox");
             let worker = Worker::new(tx);
-            worker.list(1, dir.path().to_path_buf(), Sorting::by(by), None);
+            worker.list(1, dir.path().to_path_buf(), Sorting::by(by).into(), None);
             let of = |folder: &Arc<Folder>| {
                 let entry = |name: &str| folder.get(std::ffi::OsStr::new(name)).expect("there");
                 (entry("file").bytes(), entry("link").kind().name)
@@ -532,16 +687,168 @@ mod tests {
             Sorting::default(),
         ));
         for number in 1..=30 {
-            worker.sort(number, Arc::clone(&folder), Sorting::by(By::Size));
+            worker.arrange(
+                number,
+                Arc::clone(&folder),
+                Sorting::by(By::Size).into(),
+                None,
+            );
         }
         let (mut made, start) = (Vec::new(), Instant::now());
         while made.last() != Some(&30) {
             assert!(start.elapsed() < Duration::from_secs(60), "{made:?}");
             match inbox.try_recv() {
-                Some(Msg::Sorted { number, .. }) => made.push(number),
+                Some(Msg::Arranged { number, .. }) => made.push(number),
                 _ => std::thread::sleep(Duration::from_millis(1)),
             }
         }
         assert!(made.len() < 30, "{made:?}");
+    }
+
+    fn hears(inbox: &Inbox<Msg>, number: u64) -> Option<Arc<Changes>> {
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(60), "nothing is told");
+            match inbox.try_recv() {
+                Some(Msg::Changed {
+                    number: of,
+                    changes,
+                    ..
+                }) => {
+                    assert_eq!(of, number);
+                    return changes;
+                }
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    /// What changes in the folder that is shown is told of, once what was told before was seen, and
+    /// of no other folder.
+    // Mutation checks: watch it only after it was read; go on without having been told to; go on
+    // with the folder before.
+    #[test]
+    fn the_folder_that_is_shown_is_watched() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (one, other) = (dir.path().join("one"), dir.path().join("other"));
+        for folder in [&one, &other] {
+            std::fs::create_dir(folder).expect("made");
+        }
+        let (inbox, tx) = Inbox::new().expect("an inbox");
+        let worker = Worker::new(tx);
+        worker.list(1, one.clone(), Order::default(), None);
+        assert!(told(&inbox).last().expect("read").is_watched);
+        std::fs::write(one.join("a"), "123").expect("written");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(inbox.try_recv().is_none(), "the folder was not seen yet");
+        worker.go_on();
+        let changes = hears(&inbox, 1).expect("few");
+        let a = changes.entries[std::ffi::OsStr::new("a")].as_ref();
+        assert_eq!(a.and_then(Entry::bytes), Some(3));
+        assert!(changes.free.is_some());
+
+        worker.list(2, other.clone(), Order::default(), None);
+        told(&inbox);
+        worker.go_on();
+        std::fs::write(one.join("b"), "").expect("written");
+        std::fs::write(other.join("c"), "").expect("written");
+        let changes = hears(&inbox, 2).expect("few");
+        let names: Vec<_> = changes.entries.keys().collect();
+        assert_eq!(names, [&Arc::from(std::ffi::OsStr::new("c"))]);
+
+        worker.go_on();
+        std::fs::remove_dir_all(&other).expect("removed");
+        // It may go in two steps.
+        while hears(&inbox, 2).is_some() {
+            worker.go_on();
+        }
+    }
+
+    /// Nobody tells of another folder at the same path. Who asks hears of it, and of nothing if it
+    /// is the same; what changes is told of as before.
+    // Mutation checks: do not ask; have it read again in any case; go on with the brake on.
+    #[test]
+    fn another_folder_at_the_path_is_read() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (above, folder) = (dir.path().join("above"), dir.path().join("above/it"));
+        std::fs::create_dir_all(&folder).expect("made");
+        let (inbox, tx) = Inbox::new().expect("an inbox");
+        let worker = Worker::new(tx);
+        worker.list(1, folder.clone(), Order::default(), None);
+        told(&inbox);
+        worker.go_on();
+        let is_silent = || {
+            std::thread::sleep(Duration::from_millis(300));
+            inbox.try_recv().is_none()
+        };
+        worker.look_again();
+        assert!(is_silent(), "it is the same");
+        std::fs::write(folder.join("a"), "").expect("written");
+        assert!(hears(&inbox, 1).is_some(), "the brake is off");
+        worker.go_on();
+        std::fs::rename(&above, dir.path().join("other")).expect("renamed");
+        std::fs::create_dir_all(&folder).expect("made");
+        assert!(is_silent(), "nobody tells of that");
+        worker.look_again();
+        assert!(hears(&inbox, 1).is_none(), "all of it is to be read");
+    }
+
+    /// Going in and out of folders leaves nothing behind, and neither does a window that closes.
+    // Mutation checks: do not end the watch with the next folder; do not with the window.
+    #[test]
+    fn no_watch_is_left_behind() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (inbox, tx) = Inbox::new().expect("an inbox");
+        let worker = Worker::new(tx);
+        let mut brakes = Vec::new();
+        for number in 1..20 {
+            worker.list(number, dir.path().to_path_buf(), Order::default(), None);
+            told(&inbox);
+            let watched = worker.reader.runs.all().watched.clone();
+            brakes.push(Arc::downgrade(&watched.expect("watched")));
+        }
+        let left = |most: usize| {
+            let start = Instant::now();
+            while brakes
+                .iter()
+                .filter(|brake| brake.strong_count() > 0)
+                .count()
+                > most
+            {
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "more than {most}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        left(1);
+        assert!(brakes.last().is_some_and(|brake| brake.strong_count() > 0));
+        drop(worker);
+        left(0);
+    }
+
+    /// A thread that hangs while it asks about what has changed is one that others know of.
+    // Mutation checks: do not have it known; have it known for good.
+    #[test]
+    fn a_watched_folder_that_hangs_is_known() {
+        let (runs, home) = (Runs::default(), Path::new("/home/me"));
+        let Start::Thread(id) = runs.start(1, home, Instant::now()) else {
+            panic!("a thread");
+        };
+        assert!(runs.next(id).is_some() && runs.rests(id));
+        assert!(runs.all().runs.is_empty());
+        assert!(runs.looks_again(id, 1, home) && runs.rests(id));
+        assert!(runs.looks_again(id, 1, home));
+        let late = Instant::now() + PATIENCE;
+        let again = runs.start(2, home, late);
+        assert!(
+            matches!(again, Start::Thread(_)),
+            "its names can be had: {again:?}"
+        );
+        // It is to begin anew instead of telling of what it found.
+        assert!(!runs.goes_on(id) && !runs.rests(id));
+        assert!(runs.next(id).is_some_and(|round| round.number == 2));
+        assert!(!runs.looks_again(id, 1, home), "nobody wants it");
     }
 }

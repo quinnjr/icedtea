@@ -14,7 +14,7 @@ use icedtea_desktop_entry::exec::Takes;
 use icedtea_registry::Registry;
 use icedtea_ui::view::InboxSender;
 
-use crate::core::Msg;
+use crate::core::{Msg, Spotted};
 use crate::names::short;
 use crate::programs::{MimeApps, Program, default_for};
 use crate::single::address_of;
@@ -229,9 +229,29 @@ fn send(program: &str, addresses: &[String]) -> Option<(OpenOutcome, u32)> {
 #[derive(Clone, Debug)]
 struct At {
     path: PathBuf,
+    /// Which of the folders that lead there, or what there is, it waits for.
+    asks: PathBuf,
     since: Instant,
-    /// Its folder has answered.
-    has_folder: bool,
+}
+
+/// What there is at `path`.
+fn spotted(path: &Path) -> Result<Spotted, String> {
+    let name = short(path.file_name().unwrap_or(path.as_os_str()));
+    match std::fs::metadata(path) {
+        Ok(facts) if facts.is_dir() => Ok(Spotted {
+            folder: path.to_path_buf(),
+            item: None,
+        }),
+        // Also a link that leads nowhere: it is there.
+        _ if std::fs::symlink_metadata(path).is_ok() => Ok(Spotted {
+            folder: path.parent().unwrap_or(path).to_path_buf(),
+            item: path.file_name().map(Arc::from),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(format!("You are not allowed to see “{name}”."))
+        }
+        _ => Err(format!("“{name}” is not there.")),
+    }
 }
 
 /// What is being looked at. A thread that waits for a disk cannot be ended, so none is started to
@@ -247,34 +267,39 @@ impl Looks {
         change(&mut self.all.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// The one of `paths` that would not answer. If a folder does, but what is in it does not, as
-    /// with a link to somewhere else, the rest of it is still looked at, until a few hang.
+    /// The one of `paths` that would not answer: all that is below what does not. If a folder does,
+    /// but what is in it does not, as with a link to somewhere else, the rest of it is still looked
+    /// at, until a few hang.
     fn stuck<'a>(&self, paths: &'a [PathBuf], now: Instant) -> Option<&'a PathBuf> {
         self.all(|all| {
             let hung = |at: &&At| now.duration_since(at.since) >= PATIENCE;
             let hung: Vec<_> = all.values().filter(hung).collect();
             paths.iter().find(|path| {
+                let is_below = hung.iter().any(|at| path.starts_with(&at.asks));
                 let beside = |at: &&&At| at.path.parent() == path.parent();
-                let beside: Vec<_> = hung.iter().filter(beside).collect();
-                let is_same = beside.iter().any(|at| at.path == **path || !at.has_folder);
-                is_same || beside.len() >= MOST_BESIDE
+                is_below || hung.iter().filter(beside).count() >= MOST_BESIDE
             })
         })
     }
 
     /// `look` at each path that this gets, and have it known meanwhile.
-    fn along(&self, look: impl Fn(&Path) -> Found) -> impl Fn(&Path) -> Found {
+    fn along<T>(&self, look: impl Fn(&Path) -> T) -> impl Fn(&Path) -> T {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let looks = self.clone();
         move |path| {
-            let at = At {
-                path: path.to_owned(),
-                since: Instant::now(),
-                has_folder: false,
-            };
-            looks.all(|all| all.insert(id, at));
-            let _ = path.parent().map(std::fs::symlink_metadata);
-            looks.all(|all| all.get_mut(&id).map(|at| at.has_folder = true));
+            // From the top, so that the first that hangs is the one that is known to.
+            let mut way: Vec<_> = path.ancestors().collect();
+            while let Some(asks) = way.pop() {
+                let at = At {
+                    path: path.to_owned(),
+                    asks: asks.to_owned(),
+                    since: Instant::now(),
+                };
+                looks.all(|all| all.insert(id, at));
+                if !way.is_empty() {
+                    let _ = std::fs::metadata(asks);
+                }
+            }
             let found = look(path);
             looks.all(|all| all.remove(&id));
             found
@@ -324,6 +349,35 @@ impl Opener {
             plan: plan_for_user(&paths, &looks),
         };
         self.run(look, failed);
+    }
+
+    /// Find out whether there is something at `path`, and whether it is a folder.
+    pub fn find(&self, number: u64, path: PathBuf) {
+        self.find_by(number, path, spotted);
+    }
+
+    fn find_by(
+        &self,
+        number: u64,
+        path: PathBuf,
+        look: impl Fn(&Path) -> Result<Spotted, String> + Send + 'static,
+    ) {
+        let failed = |why| Msg::Found {
+            number,
+            result: Err(why),
+        };
+        let paths = [path];
+        if let Some(path) = self.looks.stuck(&paths, Instant::now()) {
+            let _ = self.tx.send(failed(no_answer(path)));
+            return;
+        }
+        let [path] = paths;
+        let looks = self.looks.clone();
+        let find = move || Msg::Found {
+            number,
+            result: looks.along(look)(&path),
+        };
+        self.run(find, failed);
     }
 
     pub fn start(&self, number: u64, groups: Vec<Group>) {
@@ -388,6 +442,65 @@ pub fn no_answer(path: &Path) -> String {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::time::Duration;
+
+    /// A folder is gone to, and anything else is shown where it is.
+    // Mutation checks: follow a link that leads nowhere; take a link to a folder for a file.
+    #[test]
+    fn what_is_typed_is_found() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("sub")).expect("made");
+        std::fs::write(at("file"), "").expect("written");
+        std::os::unix::fs::symlink("sub", at("link")).expect("linked");
+        std::os::unix::fs::symlink("nowhere", at("lost")).expect("linked");
+        for name in ["sub", "link"] {
+            let there = spotted(&at(name)).expect("there");
+            assert_eq!((there.folder, there.item), (at(name), None));
+        }
+        for name in ["file", "lost"] {
+            let there = spotted(&at(name)).expect("there");
+            let item = Arc::<std::ffi::OsStr>::from(std::ffi::OsStr::new(name));
+            assert_eq!((&*there.folder, there.item), (dir.path(), Some(item)));
+        }
+        for name in ["none", "file/none"] {
+            assert!(spotted(&at(name)).is_err(), "{name}");
+        }
+    }
+
+    /// A typed path that does not answer is known to hang as long as it does.
+    // Mutation check: look at it without having that known.
+    #[test]
+    fn a_typed_path_that_hangs_is_known() {
+        let (_inbox, tx) = icedtea_ui::view::Inbox::new().expect("an inbox");
+        let opener = Opener::new(tx);
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let (answer, answered) = std::sync::mpsc::channel::<()>();
+        opener.find_by(1, "/net/dead".into(), move |_| {
+            begun.send(()).expect("heard");
+            let _ = answered.recv();
+            Err("No.".to_owned())
+        });
+        has_begun.recv().expect("it has begun");
+        let paths = [PathBuf::from("/net/dead")];
+        let is_stuck = || {
+            let late = Instant::now() + PATIENCE;
+            opener.looks.stuck(&paths, late).is_some()
+        };
+        assert!(is_stuck());
+        // Wherever one goes below it, it takes no other thread.
+        for at in 0..2 * MOST_THREADS as u64 {
+            let late = Instant::now() + PATIENCE;
+            let path = PathBuf::from(format!("/net/dead/{at}/a"));
+            assert!(opener.looks.stuck(&[path], late).is_some());
+        }
+        drop(answer);
+        let end = Instant::now() + Duration::from_secs(60);
+        while is_stuck() {
+            assert!(Instant::now() < end, "it has answered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     fn program(name: &str, takes: Takes) -> Program {
         Program {
@@ -486,33 +599,35 @@ mod tests {
     fn a_file_that_hangs_is_waited_for_once() {
         let looks = Looks::default();
         let (now, late) = (Instant::now(), Instant::now() + PATIENCE);
-        let add = |id, path: &str, has_folder| {
-            let path = path.into();
-            let since = now;
-            let at = At {
-                path,
-                since,
-                has_folder,
-            };
+        let add = |id, path: &str, asks: &str| {
+            let (path, asks, since) = (path.into(), asks.into(), now);
+            let at = At { path, asks, since };
             looks.all(|all| all.insert(id, at));
         };
         let is_stuck = |path: &str, now| looks.stuck(&[path.into()], now).is_some();
-        add(1, "/net/dead/a", false);
-        add(2, "/home/me/link", true);
+        add(1, "/net/dead/a", "/net/dead");
+        add(2, "/home/me/link", "/home/me/link");
         assert!(!is_stuck("/net/dead/a", now), "it may be slow");
-        for stuck in ["/net/dead/a", "/net/dead/b", "/home/me/link"] {
+        for stuck in [
+            "/net/dead",
+            "/net/dead/a",
+            "/net/dead/b",
+            "/net/dead/c/d/e",
+            "/home/me/link",
+            "/home/me/link/a",
+        ] {
             assert!(is_stuck(stuck, late), "{stuck}");
         }
-        for works in ["/home/me/a", "/net/a", "/net/dead"] {
+        for works in ["/home/me/a", "/net/a", "/net/dead2", "/net", "/"] {
             assert!(!is_stuck(works, late), "{works}");
         }
-        add(3, "/home/me/other", true);
-        add(4, "/home/me/third", true);
+        add(3, "/home/me/other", "/home/me/other");
+        add(4, "/home/me/third", "/home/me/third");
         assert!(is_stuck("/home/me/a", late));
 
         let looks = Looks::default();
         let look = looks.along(|path| {
-            assert!(looks.all(|all| all.values().any(|at| at.path == path && at.has_folder)));
+            assert!(looks.all(|all| all.values().any(|at| at.path == path && at.asks == path)));
             Found::Folder
         });
         look(Path::new("/"));

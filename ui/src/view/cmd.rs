@@ -21,6 +21,13 @@ pub enum Cmd<Msg> {
     Batch(Vec<Cmd<Msg>>),
     /// Fire once, after `Duration`, on the animation clock.
     After(Duration, Rc<dyn Fn() -> Msg>),
+    /// Fire once, when the compositor has shown the window as it is after this. While nobody can
+    /// see it that does not come, so what goes on by itself can wait for it. What the user does to
+    /// the window counts as well.
+    WhenSeen(Rc<dyn Fn() -> Msg>),
+    /// Fire once, when the pointer has not done anything to the window for so long, and no button
+    /// is down: for what would change what is under it.
+    WhenStill(Duration, Rc<dyn Fn() -> Msg>),
     /// Put text on the clipboard.
     Copy(String),
     /// Read the clipboard; the closure sees `None` on no offer or timeout.
@@ -125,6 +132,8 @@ impl<Msg> std::fmt::Debug for Cmd<Msg> {
             Cmd::None => f.write_str("None"),
             Cmd::Batch(list) => f.debug_tuple("Batch").field(list).finish(),
             Cmd::After(d, _) => write!(f, "After({d:?}, ..)"),
+            Cmd::WhenSeen(_) => f.write_str("WhenSeen(..)"),
+            Cmd::WhenStill(d, _) => write!(f, "WhenStill({d:?}, ..)"),
             Cmd::Copy(text) => write!(f, "Copy({} bytes)", text.len()),
             Cmd::Paste(_) => f.write_str("Paste(..)"),
             Cmd::SetPrimary(text) => write!(f, "SetPrimary({} bytes)", text.len()),

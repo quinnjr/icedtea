@@ -515,6 +515,10 @@ pub trait ScrolledWindowExt<Msg>: Sized {
     /// same id: the user may have scrolled away from it.
     #[must_use]
     fn scroll_request(self, n: i64) -> Self;
+    /// Stay with what is in view while the content grows or shrinks above it: by how many px it
+    /// has so far, all in all.
+    #[must_use]
+    fn scroll_shift(self, px: i64) -> Self;
     /// Go back to the start when `content` changes: name what is being shown,
     /// and different content in the same scroller does not open part-way down.
     #[must_use]
@@ -560,6 +564,9 @@ impl<Msg: Clone + 'static> ScrolledWindowExt<Msg> for View<Msg> {
     }
     fn scroll_request(self, n: i64) -> Self {
         self.prop(PropName::ScrollRequest, Prop::Int(n))
+    }
+    fn scroll_shift(self, px: i64) -> Self {
+        self.prop(PropName::ScrollShift, Prop::Int(px))
     }
     fn scroll_reset(self, content: &str) -> Self {
         self.prop(PropName::ScrollReset, content)
@@ -1170,7 +1177,15 @@ impl<Msg: Clone + 'static> View<Msg> {
         self.on(EventKind::KeyPressed, Handler::Key(Rc::new(f)))
     }
 
-    /// The same for a key that is let go, which [`Self::on_key`] does not hear of.
+    /// A key was pressed inside this box, and what has the focus had no use for it, nor had any box
+    /// in between. [`Self::on_key`] of a box comes before all of them: what a text field does with
+    /// a key, as with Backspace, belongs here.
+    #[must_use]
+    pub fn on_key_declined(self, f: impl Fn(&KeyEvent) -> Option<Msg> + 'static) -> Self {
+        self.on(EventKind::KeyDeclined, Handler::Key(Rc::new(f)))
+    }
+
+    /// [`Self::on_key`] for a key that is let go, which that one does not hear of.
     #[must_use]
     pub fn on_key_released(self, f: impl Fn(&KeyEvent) -> Option<Msg> + 'static) -> Self {
         self.on(EventKind::KeyReleased, Handler::Key(Rc::new(f)))
@@ -1398,6 +1413,7 @@ mod tests {
             widget::<Msg>(Kind::ScrolledWindow).on_scrolled(|v| Msg::Value(v as u64)),
             widget::<Msg>(Kind::Entry).on_key(|_| Some(Msg::Clicked)),
             widget::<Msg>(Kind::Entry).on_key_released(|_| Some(Msg::Clicked)),
+            widget::<Msg>(Kind::Box).on_key_declined(|_| Some(Msg::Clicked)),
             // M6: the six drag-and-drop kinds, each with its setter.
             widget::<Msg>(Kind::Box).on_drag_start(Msg::Clicked),
             widget::<Msg>(Kind::Box).on_drag_enter(Msg::Clicked),
@@ -1425,7 +1441,7 @@ mod tests {
         sorted.dedup();
         assert_eq!(
             sorted.len(),
-            27,
+            28,
             "two setters bound the same EventKind: {bound:?}"
         );
 

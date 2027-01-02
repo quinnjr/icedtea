@@ -1,6 +1,7 @@
 //! A window: the state, and what does its effects.
 
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -15,10 +16,14 @@ use icedtea_ui::window::popup::{PopupAnchorPoint, Positioner};
 use icedtea_ui::window::{Role, SurfaceSpec, Window};
 use jiff::Zoned;
 
-use crate::core::{Effect, Msg, State, update};
+use crate::core::{Effect, Msg, Spot, State, update};
+use crate::kept::Keeper;
 use crate::open::Opener;
 use crate::style;
-use crate::view::{COMMANDS, ITEMS, MIDDLE, REFUSE, menu, menu_size, view};
+use crate::view::{
+    COMMANDS, CRUMBS, ITEMS, MORE, PATH, REFUSE, SCROLLER, SEARCH, SEARCH_BOX, SIDEBAR, WINDOW,
+    crumbs_room, menu, menu_size, view,
+};
 use crate::work::{PATIENCE, Worker};
 
 /// How long a question is there before it can be answered with yes.
@@ -27,12 +32,17 @@ const READ: Duration = Duration::from_secs(1);
 /// How long after a file was opened doing so again is taken for the same.
 const AGAIN: Duration = Duration::from_secs(1);
 
+/// How long the pointer is still before what is under it changes by itself.
+const RESTS: Duration = Duration::from_millis(300);
+
 /// How long a program is said to be starting.
 const STARTS: Duration = Duration::from_secs(4);
 
 pub(crate) const SIZE: (u32, u32) = (1000, 608);
 /// Narrower, the way to a folder and the table have no room.
 pub(crate) const MIN_SIZE: (u32, u32) = (640, 360);
+
+type Places = Rc<RefCell<HashMap<String, Rect>>>;
 
 /// The model of the loop: a [`State`], and all that is outside it.
 pub struct Model {
@@ -41,14 +51,15 @@ pub struct Model {
     opener: Opener,
     /// Who draws pictures, if there could be one.
     pictures: Option<Sender<PathBuf>>,
-    /// Where the middle of the window is, for the menu.
-    middle: Rc<Cell<Rect>>,
+    keeper: Keeper,
+    /// Where everything with an id was in the last frame.
+    places: Places,
 }
 
 impl Model {
     /// `helper` draws the pictures.
     #[must_use]
-    pub fn new(state: State, tx: InboxSender<Msg>, helper: Helper) -> Self {
+    pub fn new(state: State, tx: InboxSender<Msg>, helper: Helper, keeper: Keeper) -> Self {
         let drawn = tx.clone();
         let pictures = crate::picture::spawn(helper, move |path, picture| {
             let _ = drawn.send(Msg::Pictured { path, picture });
@@ -60,7 +71,8 @@ impl Model {
             pictures: pictures
                 .inspect_err(|err| tracing::warn!(%err, "no thread for pictures"))
                 .ok(),
-            middle: Rc::default(),
+            keeper,
+            places: Rc::default(),
         }
     }
 
@@ -79,19 +91,33 @@ impl Model {
             Effect::List {
                 number,
                 path,
-                sorting,
+                order,
                 known,
             } => {
-                self.worker.list(number, path, sorting, known);
+                self.worker.list(number, path, order, known);
                 late(number)
             }
             Effect::WaitFor(number) => late(number),
-            Effect::Sort {
+            Effect::Arrange {
                 number,
                 folder,
-                sorting,
+                order,
+                changes,
             } => {
-                self.worker.sort(number, folder, sorting);
+                self.worker.arrange(number, folder, order, changes);
+                Cmd::None
+            }
+            Effect::WaitUntilStill(number) => {
+                Cmd::WhenStill(RESTS, Rc::new(move || Msg::Still(number)))
+            }
+            Effect::TellWhenSeen(number) => Cmd::WhenSeen(Rc::new(move || Msg::Seen(number))),
+            Effect::TellWhenBack => Cmd::WhenSeen(Rc::new(|| Msg::IsBack)),
+            Effect::LookAgain => {
+                self.worker.look_again();
+                Cmd::None
+            }
+            Effect::GoOn => {
+                self.worker.go_on();
                 Cmd::None
             }
             Effect::LookAt { number, paths } => {
@@ -111,6 +137,15 @@ impl Model {
             Effect::WaitForProgram(number) => {
                 Cmd::After(STARTS, Rc::new(move || Msg::SaidStarted(number)))
             }
+            Effect::Find { number, path } => {
+                self.opener.find(number, path);
+                Cmd::None
+            }
+            Effect::WaitToFind(number) => {
+                Cmd::After(PATIENCE, Rc::new(move || Msg::FoundLate(number)))
+            }
+            Effect::FocusPath => Cmd::FocusId(PATH.to_owned()),
+            Effect::FocusSearch => Cmd::FocusId(SEARCH.to_owned()),
             Effect::FocusItems => Cmd::FocusId(ITEMS.to_owned()),
             // With the ring: who presses Return is to see what that answers.
             Effect::FocusQuestion => Cmd::FocusShown(REFUSE.to_owned()),
@@ -122,12 +157,20 @@ impl Model {
                 Cmd::None
             }
             Effect::SetTitle(title) => Cmd::SetTitle(title),
-            Effect::OpenMenu(x, y) => self.open_menu(x, y),
+            Effect::OpenMenu(at) => self.open_menu(&at),
+            Effect::Keep(change) => {
+                self.keeper.change(change);
+                Cmd::None
+            }
             Effect::CloseMenu(key) => Cmd::ClosePopup(key),
             // Who has just pressed something in the bar goes on with the items.
             Effect::Focus => Cmd::FocusBack {
                 id: ITEMS.to_owned(),
                 from: Some(COMMANDS.to_owned()),
+            },
+            Effect::LeaveSearch => Cmd::FocusBack {
+                id: ITEMS.to_owned(),
+                from: Some(SEARCH_BOX.to_owned()),
             },
             Effect::WakeAtMidnight => Cmd::After(
                 until_midnight(&Zoned::now()),
@@ -136,20 +179,44 @@ impl Model {
         }
     }
 
-    fn open_menu(&self, x: f64, y: f64) -> Cmd<Msg> {
-        let middle = self.middle.get();
-        let at = Rect {
-            x: middle.x + x as f32,
-            y: middle.y + y as f32,
+    fn open_menu(&self, at: &Spot) -> Cmd<Msg> {
+        let places = self.places.borrow();
+        let place = |id: &str| places.get(id).copied();
+        let point = |id, x: f64, y: f64| {
+            place(id).map(|part| Rect {
+                x: part.x + x as f32,
+                y: part.y + y as f32,
+                width: 1.0,
+                height: 1.0,
+            })
+        };
+        let at = match at {
+            Spot::In(part, x, y) => point(part, *x, *y),
+            // What was scrolled away from has its menu where the rest is.
+            Spot::At(id) => place(id).filter(|at| {
+                let part = match id {
+                    _ if id.starts_with("item ") => SCROLLER,
+                    _ if id.starts_with("place ") => SIDEBAR,
+                    _ => WINDOW,
+                };
+                // To the pixels of some scales it may stick out a little.
+                let (from, to) = (at.y + 0.5, at.y + at.height - 0.5);
+                place(part).is_some_and(|all| from >= all.y && to <= all.y + all.height)
+            }),
+        };
+        let at = at.or_else(|| point(crate::view::MIDDLE, 20.0, 20.0));
+        let at = at.unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
             width: 1.0,
             height: 1.0,
-        };
+        });
         let choices = self.state.choices();
-        let sorted_by = self.state.sorting.by;
+        let order = self.state.order.clone();
         Cmd::OpenPopup {
             anchor: PopupAnchorPoint::Rect(at),
             positioner: Positioner::menu(at, menu_size(&choices)),
-            view: Rc::new(move || menu(&choices, sorted_by)),
+            view: Rc::new(move || menu(&choices, &order)),
         }
     }
 }
@@ -177,23 +244,55 @@ pub fn of_popup(event: PopupEvent) -> Option<Msg> {
     }
 }
 
+/// What the window is to know of the room for the folders that lead to its own, if that is not
+/// `room` and `widths` any more.
+fn measured(
+    all: &HashMap<String, Rect>,
+    room: &mut i32,
+    widths: &mut HashMap<String, i32>,
+) -> Option<Msg> {
+    let is_now = crumbs_room(all.get(CRUMBS)?.width);
+    let is_one = |id: &str| id == MORE || id.starts_with("crumb ");
+    let crumbs = all.iter().filter(|(id, _)| is_one(id));
+    let crumbs = crumbs.map(|(id, place)| (id.clone(), place.width.ceil() as i32));
+    let new: Vec<_> = crumbs
+        .filter(|(id, width)| widths.get(id) != Some(width))
+        .collect();
+    if new.is_empty() && is_now == *room {
+        return None;
+    }
+    // The state does the same.
+    if widths.len() + new.len() > crate::core::MOST_WIDTHS {
+        widths.clear();
+    }
+    *room = is_now;
+    widths.extend(new.iter().cloned());
+    Some(Msg::Measured(is_now, new))
+}
+
 /// The loop of a window, but for the window.
 #[must_use]
 pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, Msg> {
-    let middle = Rc::clone(&model.middle);
+    let places = Rc::clone(&model.places);
     let mut size = (0, 0);
+    let (mut room, mut widths) = (0, HashMap::new());
     let sheet = style::following();
     // The loop has nothing it does first.
     let _ = tx.send(Msg::Start);
     App::new(model, Model::update, Model::view)
         .with_inbox(inbox)
         .on_popup(of_popup)
+        .on_active(Msg::Active)
         .with_popups_dismissed_by_press(true)
         .with_autofocus_id(ITEMS)
         .on_frame(move |window| {
-            if let Some(allocation) = window.allocation(MIDDLE) {
-                middle.set(allocation.border_box);
+            let all = window.allocations().into_iter();
+            let all = all.map(|(id, allocation)| (id, allocation.border_box));
+            let all: HashMap<_, _> = all.collect();
+            if let Some(msg) = measured(&all, &mut room, &mut widths) {
+                let _ = tx.send(msg);
             }
+            *places.borrow_mut() = all;
             let is_now = window.size();
             if is_now != size && tx.send(Msg::Size(is_now.0, is_now.1)).is_ok() {
                 size = is_now;
@@ -203,7 +302,7 @@ pub fn app(model: Model, inbox: Inbox<Msg>, tx: InboxSender<Msg>) -> App<Model, 
 }
 
 /// Have a window on what `state` has, until it is closed.
-pub fn run(state: State, inbox: Inbox<Msg>, tx: InboxSender<Msg>) {
+pub fn run(state: State, inbox: Inbox<Msg>, tx: InboxSender<Msg>, keeper: Keeper) {
     let spec = SurfaceSpec {
         role: Role::Toplevel,
         size: SIZE,
@@ -220,7 +319,7 @@ pub fn run(state: State, inbox: Inbox<Msg>, tx: InboxSender<Msg>) {
         }
     };
     window.set_min_size(MIN_SIZE);
-    let model = Model::new(state, tx.clone(), Helper::default());
+    let model = Model::new(state, tx.clone(), Helper::default(), keeper);
     if let Err(err) = app(model, inbox, tx).run(window) {
         tracing::error!(?err, "the loop of a window stopped");
     }
@@ -231,6 +330,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::path::Path;
     use std::sync::Arc;
 
     use icedtea_ui::anim::ManualClock;
@@ -238,6 +338,7 @@ mod tests {
     use icedtea_ui::icons::IconTheme;
     use icedtea_ui::view::app::ScriptStep;
     use icedtea_ui::window::keyboard::{KeyEvent, Mods};
+    use icedtea_ui::window::pointer::{Scroll, ScrollSource};
     use icedtea_ui::window::{InputEvent, SurfaceTarget};
     use xkbcommon::xkb::{Keysym, keysyms};
 
@@ -255,11 +356,124 @@ mod tests {
     fn each_folder_that_is_asked_for_is_waited_for() {
         let (_inbox, tx) = Inbox::new().expect("an inbox");
         let state = crate::core::tests::state("/nowhere");
-        let mut model = Model::new(state, tx, Helper::default());
+        let mut model = Model::new(state, tx, Helper::default(), Keeper::new(|_| {}));
         assert!(waits(&model.update(Msg::Start)));
         assert!(waits(&model.update(Msg::Go("/nowhere/else".into()))));
         assert!(waits(&model.update(Msg::Reload)));
         assert!(!waits(&model.update(Msg::TogglePanel)));
+    }
+
+    fn model(state: State) -> Model {
+        let (_inbox, tx) = Inbox::new().expect("an inbox");
+        Model::new(state, tx, Helper::default(), Keeper::new(|_| {}))
+    }
+
+    /// A menu is at what it is of, unless that is not in view: behind the heads of the columns, or
+    /// the bars, it is not.
+    // Mutation checks: go by the window; have it where the item is in any case.
+    #[test]
+    fn a_menu_is_where_something_is_seen() {
+        let model = model(crate::core::tests::state("/nowhere"));
+        let rect = |x: f32, y: f32, width: f32, height: f32| Rect::new(x, y, width, height);
+        let mut places = HashMap::from([
+            (WINDOW.to_owned(), rect(0.0, 0.0, 900.0, 600.0)),
+            (SIDEBAR.to_owned(), rect(0.0, 80.0, 200.0, 520.0)),
+            (
+                crate::view::MIDDLE.to_owned(),
+                rect(200.0, 80.0, 700.0, 480.0),
+            ),
+            (SCROLLER.to_owned(), rect(200.0, 110.0, 700.0, 450.0)),
+            (MORE.to_owned(), rect(150.0, 45.0, 48.0, 30.0)),
+        ]);
+        let mut anchor = |id: &str, y: Option<f32>| {
+            if let Some(y) = y {
+                places.insert(id.to_owned(), rect(210.0, y, 600.0, 36.0));
+            }
+            *model.places.borrow_mut() = places.clone();
+            let Cmd::OpenPopup { anchor, .. } = model.open_menu(&Spot::At(id.to_owned())) else {
+                panic!("no menu");
+            };
+            match anchor {
+                PopupAnchorPoint::Rect(at) => at.y,
+                other => panic!("{other:?}"),
+            }
+        };
+        let elsewhere = 100.0;
+        for (y, is_seen) in [
+            (110.0, true),
+            (109.7, true),
+            (300.0, true),
+            (524.0, true),
+            (90.0, false),
+            (50.0, false),
+            (540.0, false),
+            (700.0, false),
+        ] {
+            let at = if is_seen { y } else { elsewhere };
+            assert_eq!(anchor("item a", Some(y)), at, "{y}");
+        }
+        assert_eq!(anchor("place /a", Some(90.0)), 90.0);
+        assert_eq!(anchor("place /a", Some(60.0)), elsewhere);
+        assert_eq!(anchor(MORE, None), 45.0);
+    }
+
+    /// Whatever room there is, the folder that is open is all there, and as many above it as there
+    /// is room for.
+    // Mutation checks: go by less for the button before them than it has; do not measure it.
+    #[test]
+    fn the_last_folder_of_a_long_way_is_all_there() {
+        let sheet = style::sheet_in(
+            icedtea_ui::app::ThemeEnv::default(),
+            &style::Look::default(),
+        );
+        let places = |state: State| -> HashMap<String, Rect> {
+            let probe = App::new(model(state), Model::update, Model::view)
+                .probe(
+                    (WIDTH.get(), 600),
+                    sheet.clone(),
+                    FontDatabase::probe_only(),
+                    no_icons(),
+                    Rc::new(ManualClock::new()),
+                )
+                .expect("it lays out");
+            let nodes = probe.root().descendants();
+            let all = nodes.filter_map(|node| {
+                let id = node.id()?.as_str().to_owned();
+                Some((id, probe.allocation(&node)?.border_box))
+            });
+            all.collect()
+        };
+        thread_local! {
+            static WIDTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let mut hidden = std::collections::BTreeSet::new();
+        for width in (MIN_SIZE.0..1000).step_by(7) {
+            WIDTH.set(width);
+            let (mut room, mut widths) = (0, HashMap::new());
+            let mut told = Vec::new();
+            let all = loop {
+                let mut state = crate::core::tests::state(
+                    "/home/me/Pictures/Two thousand and seven/In the mountains/At night",
+                );
+                for msg in told.iter().cloned() {
+                    update(&mut state, msg);
+                }
+                let all = places(state);
+                match measured(&all, &mut room, &mut widths) {
+                    Some(msg) => told.push(msg),
+                    None => break all,
+                }
+                assert!(told.len() < 8, "it comes to an end");
+            };
+            let crumbs = all[CRUMBS];
+            let of = |path: &str| all.get(&crate::view::node_of_crumb(Path::new(path)));
+            let last = of("/home/me/Pictures/Two thousand and seven/In the mountains/At night");
+            let last = last.expect("the last one");
+            let left = crumbs.right() - last.right();
+            assert!(left >= 0.0, "{width}: it sticks out by {left}");
+            hidden.insert(all.contains_key(MORE));
+        }
+        assert_eq!(hidden.len(), 2, "with the button and without");
     }
 
     /// What a user does in a sequence, and what comes to the window by itself.
@@ -278,6 +492,13 @@ mod tests {
         View(u32),
         /// The order of this column, as its line of the menu asks for it.
         Sort(usize),
+        /// Ctrl+F, or Ctrl+L, and this typed there, and so much of it deleted again.
+        Search(&'static str, usize),
+        Path(&'static str, usize),
+        /// The wheel over the items, by so many px.
+        Turn(f32),
+        /// Something in the folder changes, of which the window is told if it has seen the last.
+        Change,
         /// What was asked for outside is there.
         Answer,
         /// Time goes by: two clicks are two, and there is a frame.
@@ -289,9 +510,21 @@ mod tests {
     /// The model of the window, and what there is to check of it.
     struct Checked {
         model: Model,
-        /// What is in the folder, in no order.
+        /// What is in the folder, in no order, and what there may be in it after a while.
         files: Vec<&'static str>,
+        later: &'static [&'static str],
+        /// Where the frames are told of, up to where that was read, and the last one.
+        report: Option<PathBuf>,
+        read_to: u64,
+        frame: HashMap<String, [f32; 4]>,
+        scene: Option<Scene>,
+        /// What the fields are to have in them once the act is over.
+        filter: Option<String>,
+        typed: Option<String>,
         answers: VecDeque<Msg>,
+        /// The number of what was read last, and whether more may be told of it.
+        number: u64,
+        goes_on: bool,
         acts: Vec<Act>,
         rng: u64,
         /// Which of `acts` is done now.
@@ -308,14 +541,41 @@ mod tests {
         log: Rc<RefCell<Seen>>,
     }
 
+    /// What is in view, and what it goes by.
+    struct Scene {
+        order: crate::listing::Order,
+        layout: crate::core::Layout,
+        reveal: i64,
+        ids: Vec<crate::listing::Id>,
+        scroller: [f32; 4],
+        /// The item at the top, or the list at its beginning.
+        top: String,
+        tops: HashMap<String, f32>,
+        /// Whether it is scrolled as far as it goes.
+        is_at_start: bool,
+        is_at_end: bool,
+    }
+
     #[derive(Default)]
     struct Seen {
-        opens: usize,
-        opens_none: usize,
+        /// How often Return has opened something, and nothing, a folder that was scrolled was
+        /// another, and something was typed in a field.
+        counts: [usize; 4],
         wrong: Option<String>,
     }
 
     const ALL: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    /// What there may be in the folder after a while.
+    const LATER: [&str; 11] = ["a", "b", "c", "d", "e", "f", "g", "h", ".a", ".b", "ab"];
+    /// The same of a folder that is scrolled.
+    fn many() -> &'static [&'static str] {
+        static MANY: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+            let name = |at: usize| format!("{}{at:02}", ["a", "b", "c", "d", ".a"][at % 5]);
+            (0..100).map(|at| &*name(at).leak()).collect()
+        });
+        &MANY
+    }
+
     /// A number that no wait has: the act of that place begins, or the last one is over.
     const MARK: u64 = 1 << 40;
 
@@ -340,9 +600,18 @@ mod tests {
             }
             update(&mut state, Msg::Size(SIZE.0, SIZE.1));
             Self {
-                model: Model::new(state, tx, Helper::default()),
+                model: Model::new(state, tx, Helper::default(), Keeper::new(|_| {})),
                 files: files.to_vec(),
+                later: &LATER,
+                report: None,
+                read_to: 0,
+                frame: HashMap::new(),
+                scene: None,
+                filter: None,
+                typed: None,
                 answers: VecDeque::new(),
+                number: 0,
+                goes_on: false,
                 acts,
                 rng,
                 now: 0,
@@ -364,12 +633,14 @@ mod tests {
             let Some(Msg::Listed { number, .. }) = self.answers.pop_front() else {
                 panic!("the folder is not asked for");
             };
-            let folder = crate::listing::Folder::new(self.entries(), self.model.state.sorting);
+            let folder =
+                crate::listing::Folder::new(self.entries(), self.model.state.order.clone());
             let _ = self.update(Msg::Listed {
                 number,
                 result: Ok(Arc::new(folder)),
                 now: self.model.state.now.clone(),
             });
+            self.goes_on = true;
         }
 
         fn entries(&self) -> Vec<crate::listing::Entry> {
@@ -382,8 +653,229 @@ mod tests {
             self.files.iter().map(entry).collect()
         }
 
+        /// A few come or go: which ones.
+        fn come_and_go(&mut self, most: usize) -> Vec<&'static str> {
+            let mut all = Vec::new();
+            // So that there is a lot less to scroll at times.
+            let only_go = most > 3 && next(&mut self.rng, 2) == 0;
+            for _ in 0..next(&mut self.rng, most) {
+                let name = self.later[next(&mut self.rng, self.later.len())];
+                match self.files.iter().position(|there| *there == name) {
+                    Some(there) => drop(self.files.swap_remove(there)),
+                    None if only_go => continue,
+                    None => self.files.push(name),
+                }
+                all.push(name);
+            }
+            all
+        }
+
+        /// How many of them at most: many where that moves what is in view.
+        fn most(&mut self) -> usize {
+            match self.later.len() > LATER.len() && next(&mut self.rng, 2) == 0 {
+                true => 40,
+                false => 3,
+            }
+        }
+
+        /// As it is told of by who watches the folder.
+        fn change(&mut self) -> Option<Msg> {
+            if !std::mem::take(&mut self.goes_on) {
+                return None;
+            }
+            let id = |name: &str| crate::listing::Id::from(std::ffi::OsStr::new(name));
+            let most = self.most();
+            let mut changed = self.come_and_go(most);
+            let mut renamed = Vec::new();
+            let free = self.later.iter().find(|name| !self.files.contains(name));
+            if let (Some(to), true) = (free, next(&mut self.rng, 2) == 0 && !self.files.is_empty())
+            {
+                let at = next(&mut self.rng, self.files.len());
+                let from = std::mem::replace(&mut self.files[at], to);
+                // One that came and has another name by now was never told of.
+                renamed.push((id(from), id(to)));
+                changed.extend([from, to]);
+            }
+            let there = self.entries();
+            let of = |name: &str| there.iter().find(|entry| entry.id == id(name)).cloned();
+            let entries = changed.iter().map(|name| (id(name), of(name))).collect();
+            let changes = crate::listing::Changes {
+                entries,
+                renamed,
+                free: None,
+            };
+            Some(Msg::Changed {
+                number: self.number,
+                changes: (next(&mut self.rng, 8) > 0).then(|| Arc::new(changes)),
+                now: self.model.state.now.clone(),
+            })
+        }
+
+        /// What is shown once nothing is on its way is what there is. What is selected is among it.
+        fn check(&self) {
+            let state = &self.model.state;
+            let shown: Vec<_> = state.shown().iter().map(|entry| entry.id.clone()).collect();
+            if state
+                .selected
+                .as_ref()
+                .is_some_and(|id| !shown.contains(id))
+                && state.is_settled()
+            {
+                self.fail("what is selected is not there");
+            }
+            if !self.answers.is_empty() || !self.goes_on || !state.is_settled() {
+                return;
+            }
+            let folder = crate::listing::Folder::new(self.entries(), state.order.clone());
+            if shown
+                != folder
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect::<Vec<_>>()
+            {
+                self.fail("what is shown is not what there is");
+            }
+        }
+
+        /// What was typed is in the fields.
+        fn check_fields(&mut self) {
+            let state = &self.model.state;
+            let filter = self.filter.take();
+            if filter.is_some_and(|text| *text != *state.order.filter) {
+                self.fail("something else is searched for");
+            }
+            let typed = self.typed.take();
+            if typed.is_some_and(|text| state.typed() != Some(&*text)) {
+                self.fail("another path is typed");
+            }
+        }
+
+        /// The fields have been told to have this in them, by what begins now.
+        fn expect_typed(&mut self) {
+            let state = &self.model.state;
+            // That has the keyboard.
+            if state.menu.is_some() {
+                return;
+            }
+            let of = |text: String, deleted: usize| {
+                let left = text.chars().count().saturating_sub(deleted);
+                Some(text.chars().take(left).collect())
+            };
+            match self.acts.get(self.now) {
+                Some(Act::Search(text, deleted)) => {
+                    self.filter = of(format!("{}{text}", state.order.filter), *deleted);
+                }
+                // Until something is, it has the one that is open.
+                Some(Act::Path("", 0)) => return,
+                Some(Act::Path(text, deleted)) if state.typed().is_none() => {
+                    self.typed = of((*text).to_owned(), *deleted);
+                }
+                _ => return,
+            }
+            self.log.borrow_mut().counts[3] += 1;
+        }
+
+        /// The last frame, as it was laid out.
+        fn read_frame(&mut self) -> Option<()> {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut file = std::fs::File::open(self.report.as_ref()?).ok()?;
+            file.seek(SeekFrom::Start(self.read_to)).ok()?;
+            let mut text = String::new();
+            self.read_to += file.read_to_string(&mut text).ok()? as u64;
+            let last = text
+                .rsplit("frame ")
+                .next()
+                .filter(|last| !last.is_empty())?;
+            let of = |line: &str| {
+                let mut parts = line.strip_prefix("alloc ")?.rsplitn(5, ' ');
+                let mut number = || parts.next()?.parse::<f32>().ok();
+                let (h, w, y, x) = (number()?, number()?, number()?, number()?);
+                Some((parts.next()?.to_owned(), [x, y, w, h]))
+            };
+            self.frame = last.lines().filter_map(of).collect();
+            Some(())
+        }
+
+        fn scene(&self) -> Option<Scene> {
+            let state = &self.model.state;
+            let shown = state.shown();
+            let scroller = *self.frame.get(SCROLLER)?;
+            let list = self.frame.get(ITEMS)?;
+            let top = state.top().map(crate::view::node_of);
+            let items = self.frame.iter().filter(|(id, _)| id.starts_with("item "));
+            let tops = items.map(|(id, at)| (id.clone(), at[1]));
+            Some(Scene {
+                order: state.order.clone(),
+                layout: state.layout,
+                reveal: state.reveal.1,
+                ids: shown.iter().map(|entry| entry.id.clone()).collect(),
+                scroller,
+                top: top.unwrap_or_else(|| ITEMS.to_owned()),
+                tops: tops.chain([(ITEMS.to_owned(), list[1])]).collect(),
+                // With what is around the list.
+                is_at_start: list[1] >= scroller[1] - 1.0,
+                is_at_end: list[1] + list[3] <= scroller[1] + scroller[3] + 1.0,
+            })
+        }
+
+        /// All that is in view is there, and it is where it was unless the user wanted something
+        /// else.
+        fn check_view(&mut self) {
+            if self.report.is_none() {
+                return;
+            }
+            self.read_frame();
+            let Some(scene) = self.scene() else {
+                return self.fail("there is no list");
+            };
+            let state = &self.model.state;
+            let (from, to) = (scene.scroller[1], scene.scroller[1] + scene.scroller[3]);
+            let full = state.in_view();
+            for (at, entry) in state.shown().iter().enumerate() {
+                let place = self.frame.get(&crate::view::node_of(&entry.id));
+                let is_seen =
+                    place.is_some_and(|it| it[1] + it[3] > from + 1.0 && it[1] < to - 1.0);
+                if is_seen && !full.iter().any(|range| range.contains(&at)) {
+                    return self.fail("something in view is blank");
+                }
+            }
+            let is_calm = match self.acts.get(self.now) {
+                Some(Act::Key(keysyms::KEY_Return)) => self.lit.is_none(),
+                Some(Act::Key(key)) => matches!(*key, keysyms::KEY_Escape | keysyms::KEY_F5),
+                Some(Act::BackTab | Act::View(_) | Act::Sort(_) | Act::Turn(_) | Act::Head(_)) => {
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            };
+            let before = self.scene.take().filter(|was| {
+                let is_same = was.order == scene.order && was.layout == scene.layout;
+                is_calm && is_same && was.reveal == scene.reveal && was.scroller == scene.scroller
+            });
+            if let Some(was) = before
+                && let (Some(old), Some(new)) = (was.tops.get(&was.top), scene.tops.get(&was.top))
+            {
+                // What gets the keyboard is shown in full.
+                let most = match was.layout {
+                    crate::core::Layout::Details => crate::view::ROW_PX,
+                    crate::core::Layout::Icons => crate::view::TILE.1,
+                };
+                let by = new - old;
+                let is_other = was.ids != scene.ids;
+                let is_end = is_other && by > 0.0 && scene.is_at_end;
+                let is_start = is_other && by < 0.0 && scene.is_at_start;
+                if by.abs() > most as f32 && !is_end && !is_start {
+                    return self.fail(&format!("the view jumps by {by}"));
+                }
+                if is_other && !was.is_at_start {
+                    self.log.borrow_mut().counts[2] += 1;
+                }
+            }
+            self.scene = Some(scene);
+        }
+
         fn fail(&self, what: &str) {
-            let done = &self.acts[..=self.now.min(self.acts.len() - 1)];
+            let done = &self.acts[..self.acts.len().min(self.now + 1)];
             let mut log = self.log.borrow_mut();
             log.wrong.get_or_insert_with(|| {
                 format!(
@@ -400,7 +892,12 @@ mod tests {
             let has_stayed = !before.any(|act| {
                 matches!(
                     act,
-                    Act::Key(keysyms::KEY_Tab) | Act::BackTab | Act::Head(_)
+                    Act::Key(keysyms::KEY_Tab)
+                        | Act::BackTab
+                        | Act::Head(_)
+                        | Act::Search(..)
+                        | Act::Path(..)
+                        | Act::Turn(_)
                 )
             });
             let is_lit = self.was_fresh || (self.lit.is_some() && has_stayed);
@@ -415,20 +912,23 @@ mod tests {
             {
                 match &self.opened[..] {
                     [] if self.is_to_open() => self.fail("nothing is opened"),
-                    [] => self.log.borrow_mut().opens_none += 1,
+                    [] => self.log.borrow_mut().counts[1] += 1,
                     [one] if Some(one) == self.may_open.as_ref() => {
-                        self.log.borrow_mut().opens += 1
+                        self.log.borrow_mut().counts[0] += 1
                     }
                     _ => self.fail("another one is opened"),
                 }
             }
+            self.check_fields();
+            self.check_view();
             self.now = next_act;
+            self.expect_typed();
             self.opened.clear();
             self.was_fresh = std::mem::take(&mut self.is_fresh);
             let lit = self.model.state.selected.as_ref();
             self.lit = lit.map(|id| id.to_string_lossy().into_owned());
             let shown = self.model.state.shown();
-            let name = |entry: &crate::listing::Entry| entry.id.to_string_lossy().into_owned();
+            let name = |entry: &&crate::listing::Entry| entry.id.to_string_lossy().into_owned();
             // From either side.
             if let Some(Act::Key(keysyms::KEY_Tab) | Act::BackTab) = self.acts.get(next_act) {
                 self.tabbed = shown.first().map(name);
@@ -453,6 +953,10 @@ mod tests {
                             let by = crate::listing::By::ALL[*at];
                             self.update(Msg::Chosen(crate::core::Choice::SortBy(by)))
                         }
+                        Some(Act::Change) => match self.change() {
+                            Some(change) => self.update(change),
+                            None => Cmd::None,
+                        },
                         _ => Cmd::None,
                     };
                 }
@@ -466,41 +970,55 @@ mod tests {
                     return Cmd::None;
                 }
                 Msg::Selected(_) => (self.is_fresh, self.tabbed) = (true, None),
+                // The same view again leaves all as it is.
+                Msg::Show(layout) if *layout == self.model.state.layout => {}
                 Msg::PressedOn(_) | Msg::Sort(_) | Msg::Show(_) => self.tabbed = None,
                 _ => {}
             }
             let mut all = Vec::new();
             for effect in update(&mut self.model.state, msg) {
                 match effect {
-                    Effect::List {
-                        number, sorting, ..
-                    } => {
-                        for _ in 0..next(&mut self.rng, 3) {
-                            let at = next(&mut self.rng, ALL.len());
-                            match self.files.iter().position(|name| *name == ALL[at]) {
-                                Some(there) => drop(self.files.swap_remove(there)),
-                                None => self.files.push(ALL[at]),
-                            }
-                        }
-                        let folder = crate::listing::Folder::new(self.entries(), sorting);
+                    Effect::List { number, order, .. } => {
+                        let most = self.most();
+                        self.come_and_go(most);
+                        (self.number, self.goes_on) = (number, false);
+                        let folder = crate::listing::Folder::new(self.entries(), order);
                         self.answers.push_back(Msg::Listed {
                             number,
                             result: Ok(Arc::new(folder)),
                             now: self.model.state.now.clone(),
                         });
                     }
-                    Effect::Sort {
+                    Effect::Arrange {
                         number,
                         folder,
-                        sorting,
-                    } => self.answers.push_back(Msg::Sorted {
+                        order,
+                        changes,
+                    } => self.answers.push_back(Msg::Arranged {
                         number,
-                        folder: Arc::new(folder.sorted(sorting)),
+                        folder: Arc::new(folder.arranged(order, changes.as_deref())),
                     }),
+                    Effect::GoOn => self.goes_on = true,
+                    Effect::Find { number, .. } => {
+                        let item = match self.files.len() {
+                            0 => None,
+                            len => Some(self.files[next(&mut self.rng, len)]),
+                        };
+                        let there = crate::core::Spotted {
+                            folder: self.model.state.folder.clone(),
+                            item: item.map(|name| Arc::from(std::ffi::OsStr::new(name))),
+                        };
+                        let result = match next(&mut self.rng, 4) {
+                            0 => Err("It is not there.".to_owned()),
+                            _ => Ok(there),
+                        };
+                        self.answers.push_back(Msg::Found { number, result });
+                    }
                     Effect::Draw(_) | Effect::WaitFor(_) => {}
                     other => all.push(self.model.act(other)),
                 }
             }
+            self.check();
             Cmd::Batch(all)
         }
     }
@@ -552,7 +1070,13 @@ mod tests {
         IconTheme::with_name_and_roots("hicolor", vec![])
     }
 
-    fn steps(acts: &[Act], is_table: bool, places: &Places) -> Vec<ScriptStep<Msg>> {
+    /// With `has_frames`, all that an act leads to is laid out before the next one.
+    fn steps(
+        acts: &[Act],
+        is_table: bool,
+        has_frames: bool,
+        places: &Places,
+    ) -> Vec<ScriptStep<Msg>> {
         let item = |at: usize, is_table: bool| places.items[usize::from(is_table)][at];
         let mut is_table = is_table;
         let mut all = Vec::new();
@@ -585,7 +1109,9 @@ mod tests {
                     keycode: sym,
                     keysym,
                     base: Keysym::new(sym),
-                    utf8: None,
+                    utf8: char::from_u32(sym)
+                        .filter(|c| mods.is_empty() && !c.is_control() && c.is_ascii())
+                        .map(String::from),
                     mods,
                     consumed: Mods::empty(),
                     pressed,
@@ -610,11 +1136,45 @@ mod tests {
                 Act::BackTab => key(&mut all, keysyms::KEY_Tab, Mods::SHIFT),
                 Act::View(sym) => {
                     key(&mut all, sym, Mods::CTRL);
-                    is_table = sym == keysyms::KEY_2;
+                    is_table = match sym {
+                        keysyms::KEY_1 => false,
+                        keysyms::KEY_2 => true,
+                        _ => is_table,
+                    };
+                }
+                Act::Search(text, deleted) | Act::Path(text, deleted) => {
+                    let field = match act {
+                        Act::Search(..) => keysyms::KEY_f,
+                        _ => keysyms::KEY_l,
+                    };
+                    key(&mut all, field, Mods::CTRL);
+                    if field == keysyms::KEY_f {
+                        key(&mut all, keysyms::KEY_End, Mods::empty());
+                    }
+                    for c in text.chars() {
+                        key(&mut all, u32::from(c), Mods::empty());
+                    }
+                    for _ in 0..deleted {
+                        key(&mut all, keysyms::KEY_BackSpace, Mods::empty());
+                    }
+                }
+                Act::Turn(dy) => {
+                    all.push(enter((500.0, 300.0)));
+                    all.push(ScriptStep::Event(InputEvent::Scroll(Scroll {
+                        dx: 0.0,
+                        dy,
+                        source: ScrollSource::Wheel,
+                        stop: false,
+                        time_ms: 0,
+                    })));
                 }
                 Act::Wait => all.push(ScriptStep::Advance(Duration::from_millis(600))),
                 Act::Away => all.push(enter((5.0, 5.0))),
-                Act::Sort(_) | Act::Answer => {}
+                Act::Sort(_) | Act::Answer | Act::Change => {}
+            }
+            if has_frames {
+                let frame = || ScriptStep::Advance(Duration::from_millis(16));
+                all.extend(std::iter::repeat_with(frame).take(4));
             }
         }
         all.push(ScriptStep::Message(Msg::CanAgree(MARK + acts.len() as u64)));
@@ -622,7 +1182,7 @@ mod tests {
     }
 
     fn some_act(rng: &mut u64) -> Act {
-        match next(rng, 40) {
+        match next(rng, 46) {
             0..6 => Act::Item(next(rng, 8)),
             6..9 => Act::AskItem(next(rng, 8)),
             9 => Act::Empty,
@@ -643,12 +1203,32 @@ mod tests {
             24 => Act::BackTab,
             25 | 26 => Act::Key(keysyms::KEY_F5),
             27 => Act::Sort(next(rng, 4)),
-            28 => Act::View([keysyms::KEY_1, keysyms::KEY_2][next(rng, 2)]),
+            28 | 35 => {
+                let keys = [keysyms::KEY_1, keysyms::KEY_2, keysyms::KEY_h];
+                Act::View(keys[next(rng, 3)])
+            }
             29..32 => Act::Answer,
             32 => Act::Wait,
             33 => Act::Away,
             34 => Act::Key(keysyms::KEY_space),
+            36..39 => Act::Search(["", "a", "b", ".", "ab"][next(rng, 5)], next(rng, 3)),
+            39..41 => Act::Path(["a", "b/c", "~", ""][next(rng, 4)], next(rng, 3)),
             _ => Act::Key(keysyms::KEY_Return),
+        }
+    }
+
+    /// A few that go together, as what comes by itself does only with others before and after it,
+    /// or one.
+    fn some_acts(rng: &mut u64, is_scrolled: bool) -> Vec<Act> {
+        let escape = Act::Key(keysyms::KEY_Escape);
+        let turn = |rng: &mut u64| Act::Turn([300.0, 900.0, 5000.0, -200.0][next(rng, 4)]);
+        match next(rng, if is_scrolled { 10 } else { 6 }) {
+            0 => vec![Act::Change, Act::Wait, Act::Answer],
+            1 => vec![Act::Key(keysyms::KEY_F5), Act::Answer],
+            6 | 7 => vec![turn(rng)],
+            8 => vec![turn(rng), Act::Path("a", next(rng, 3)), escape],
+            9 => vec![turn(rng), Act::Search("", 0), Act::Key(keysyms::KEY_Return)],
+            _ => vec![some_act(rng)],
         }
     }
 
@@ -656,28 +1236,42 @@ mod tests {
     fn play(
         acts: Vec<Act>,
         is_table: bool,
+        is_scrolled: bool,
         seed: u64,
         (sheet, places): &(CompiledSheet, Places),
     ) -> Seen {
         let (inbox, tx) = Inbox::new().expect("an inbox");
-        let mut steps = steps(&acts, is_table, places);
+        let mut steps = steps(&acts, is_table, is_scrolled, places);
         let enter = InputEvent::KeyboardEnter {
             serial: 1,
             target: SurfaceTarget::Window,
         };
         steps.insert(0, ScriptStep::Event(enter));
-        let mut checked = Checked::new(is_table, acts, &ALL[..6], seed, tx);
+        let files = match is_scrolled {
+            true => &many()[40..],
+            false => &ALL[..6],
+        };
+        let mut checked = Checked::new(is_table, acts, files, seed, tx);
+        let dir = is_scrolled.then(|| tempfile::tempdir().expect("a directory"));
+        if let Some(dir) = &dir {
+            checked.later = many();
+            checked.report = Some(dir.path().join("report"));
+        }
         checked.start();
         let log = Rc::clone(&checked.log);
-        App::new(checked, Checked::update, |it: &Checked| it.model.view())
+        let report = checked.report.clone();
+        let mut app = App::new(checked, Checked::update, |it: &Checked| it.model.view())
             .with_inbox(inbox)
             .on_popup(of_popup)
             .with_popups_dismissed_by_press(true)
             .with_autofocus_id(ITEMS)
             .with_sheet(sheet.clone())
             .with_fonts(FontDatabase::probe_only())
-            .with_icons(no_icons())
-            .run_offscreen(SIZE, Rc::new(ManualClock::new()), steps)
+            .with_icons(no_icons());
+        if let Some(report) = report {
+            app = app.with_probe_report(report);
+        }
+        app.run_offscreen(SIZE, Rc::new(ManualClock::new()), steps)
             .expect("it runs");
         log.take()
     }
@@ -701,21 +1295,21 @@ mod tests {
                 vec![Act::Item(0), escape, enter],
                 vec![escape, Act::Item(0), escape, Act::Item(2), escape, enter],
             ] {
-                let seen = play(acts.clone(), is_table, 1, &stage);
+                let seen = play(acts.clone(), is_table, false, 1, &stage);
                 assert_eq!(seen.wrong, None);
-                assert_eq!((seen.opens, seen.opens_none), (0, 1), "{acts:?}");
+                assert_eq!(seen.counts[..2], [0, 1], "{acts:?}");
             }
             // To the first one and no further, or away from it again with a click on a head.
             let (tab, head) = (Act::Key(keysyms::KEY_Tab), Act::Head(0));
-            let seen = play(vec![tab, Act::BackTab, enter], is_table, 1, &stage);
-            assert_eq!((seen.opens, seen.wrong), (1, None));
+            let seen = play(vec![tab, Act::BackTab, enter], is_table, false, 1, &stage);
+            assert_eq!((seen.counts[0], seen.wrong), (1, None));
             if is_table {
                 let acts = vec![tab, Act::BackTab, head, enter];
-                let seen = play(acts, is_table, 1, &stage);
-                assert_eq!((seen.opens_none, seen.wrong), (1, None));
+                let seen = play(acts, is_table, false, 1, &stage);
+                assert_eq!((seen.counts[1], seen.wrong), (1, None));
             }
-            let seen = play(vec![Act::Item(2), enter], is_table, 1, &stage);
-            assert_eq!((seen.opens, seen.wrong), (1, None));
+            let seen = play(vec![Act::Item(2), enter], is_table, false, 1, &stage);
+            assert_eq!((seen.counts[0], seen.wrong), (1, None));
         }
     }
 
@@ -726,22 +1320,26 @@ mod tests {
     fn return_opens_what_is_highlighted_whatever_came_before() {
         // More of them, for when something changes here.
         let runs = std::env::var("ICEDTEA_RUNS").ok();
-        let runs = runs.map_or(600, |runs| runs.parse().expect("a number"));
+        let runs = runs.map_or(320, |runs| runs.parse().expect("a number"));
         let threads = std::thread::available_parallelism().map_or(4, |it| it.get().min(8)) as u64;
         let of = |thread: u64| {
             let stage = stage();
-            let mut all = (0, 0);
+            let mut all = [0; 4];
             for run in (thread..runs).step_by(threads as usize) {
                 let mut rng = (run + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                // These take longer.
+                let is_scrolled = run % 8 > 5;
                 let mut acts: Vec<Act> = (0..3 + next(&mut rng, 8))
-                    .map(|_| some_act(&mut rng))
+                    .flat_map(|_| some_acts(&mut rng, is_scrolled))
                     .collect();
                 acts.push(Act::Key(keysyms::KEY_Return));
-                let seen = play(acts, run % 2 == 1, rng, &stage);
+                let seen = play(acts, run % 2 == 1, is_scrolled, rng, &stage);
                 if let Some(wrong) = seen.wrong {
                     panic!("run {run}, details: {}: {wrong}", run % 2 == 1);
                 }
-                all = (all.0 + seen.opens, all.1 + seen.opens_none);
+                for (all, one) in all.iter_mut().zip(seen.counts) {
+                    *all += one;
+                }
             }
             all
         };
@@ -750,12 +1348,11 @@ mod tests {
                 .map(|thread| scope.spawn(move || of(thread)))
                 .collect();
             let all = all.into_iter().map(|it| it.join().expect("it is right"));
-            all.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+            all.fold([0; 4], |a, b| std::array::from_fn(|at| a[at] + b[at]))
         });
         // Or it says nothing.
-        assert!(
-            all.0 > runs as usize / 5 && all.1 > runs as usize / 5,
-            "{all:?}"
-        );
+        let few = [5, 5, 20, 5].map(|part| runs as usize / part);
+        let is_enough = all.iter().zip(few).all(|(count, few)| *count > few);
+        assert!(is_enough, "{all:?}");
     }
 }

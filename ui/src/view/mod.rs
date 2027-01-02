@@ -279,6 +279,12 @@ pub enum PropName {
     /// `Prop::Int`: which request `ScrollTo` is. A change repeats it, for the
     /// same id scrolled out of view since.
     ScrollRequest,
+    /// `Prop::Int`: how many px the content has grown above what is in view, since the beginning.
+    /// A change moves the view along with it, in the same frame.
+    ScrollShift,
+    /// `Prop::Bool`: a field has all of its text selected whenever it gets the focus, other than
+    /// by a press in it.
+    SelectsAll,
     /// `Prop::Str`: what an assistive technology calls the widget, when that is
     /// not the text it shows.
     AccessibleName,
@@ -508,7 +514,13 @@ impl PropName {
     #[must_use]
     pub fn all_scroll() -> &'static [PropName] {
         use PropName::*;
-        &[ScrollTo, ScrollReset, ScrollRequest]
+        &[ScrollTo, ScrollReset, ScrollRequest, ScrollShift]
+    }
+
+    /// Every `PropName` added for text fields, in declaration order.
+    #[must_use]
+    pub fn all_fields() -> &'static [PropName] {
+        &[PropName::SelectsAll]
     }
 }
 
@@ -1261,6 +1273,9 @@ pub enum EventKind {
     KeyReleased,
     /// A wheel was turned over this node, by so many notches.
     Wheel,
+    /// A key was pressed that nothing had a use for which is further in: the
+    /// other way round from [`Self::KeyPressed`], of which a box hears first.
+    KeyDeclined,
 }
 
 impl EventKind {
@@ -1304,6 +1319,7 @@ impl EventKind {
         EventKind::Hover,
         EventKind::KeyReleased,
         EventKind::Wheel,
+        EventKind::KeyDeclined,
     ];
 }
 
@@ -1851,7 +1867,7 @@ mod tests {
 
     #[test]
     fn the_event_kind_table_is_the_contract_s_eighteen_plus_m5_d5s_three() {
-        assert_eq!(EventKind::ALL.len(), 30);
+        assert_eq!(EventKind::ALL.len(), 31);
         assert_eq!(EventKind::ALL[0], EventKind::Click);
         assert_eq!(EventKind::ALL[17], EventKind::DateSelected);
         assert_eq!(EventKind::ALL[20], EventKind::PointerUp);
@@ -1864,10 +1880,11 @@ mod tests {
         // And the release of a key.
         assert_eq!(EventKind::ALL[28], EventKind::KeyReleased);
         assert_eq!(EventKind::ALL[29], EventKind::Wheel);
+        assert_eq!(EventKind::ALL[30], EventKind::KeyDeclined);
         let mut sorted = EventKind::ALL.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 30);
+        assert_eq!(sorted.len(), 31);
     }
 
     #[test]
@@ -1978,9 +1995,11 @@ mod tests {
             &[
                 PropName::ScrollTo,
                 PropName::ScrollReset,
-                PropName::ScrollRequest
+                PropName::ScrollRequest,
+                PropName::ScrollShift
             ]
         );
+        assert_eq!(PropName::all_fields(), &[PropName::SelectsAll]);
         assert_eq!(PropName::ALL.len(), 97);
     }
 

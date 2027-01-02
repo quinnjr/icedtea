@@ -2821,3 +2821,45 @@ fn tab_goes_along_a_row_of_uneven_buttons() {
     let keys: Vec<Do> = (0..8).flat_map(|_| [TAB, SPACE]).collect();
     assert_eq!(told(view, &keys), ["0", "1", "2", "3", "4", "5", "6", "7"]);
 }
+
+/// What a field does with a key is its own, and the box around it hears only of the others. The
+/// nearest box that has a use for one is the only one that gets it.
+// Mutation checks: ask the box first; go on after one has had a use for it.
+#[test]
+fn a_box_hears_of_keys_that_a_field_has_no_use_for() {
+    use icedtea_ui::window::keyboard::KeyEvent;
+    let is = |sym, msg: &'static str| {
+        move |key: &KeyEvent| (key.keysym.raw() == sym).then(|| msg.to_owned())
+    };
+    let view = move || {
+        let field = w::entry("ab").on_change(|text| format!("has {text}"));
+        let inner = w::box_(Orientation::Vertical, [field]);
+        let inner = inner.on_key_declined(is(keysyms::KEY_Menu, "inner menu"));
+        let button = w::button("b");
+        w::box_(Orientation::Vertical, [inner, button])
+            .on_key(is(keysyms::KEY_F5, "first"))
+            .on_key_declined(move |key| match key.keysym.raw() {
+                keysyms::KEY_BackSpace => Some("back".to_owned()),
+                keysyms::KEY_Menu => Some("menu".to_owned()),
+                keysyms::KEY_F5 => Some("declined".to_owned()),
+                _ => None,
+            })
+    };
+    let [back, menu, f5] =
+        [keysyms::KEY_BackSpace, keysyms::KEY_Menu, keysyms::KEY_F5].map(Do::Key);
+    let all = [TAB, END, back, back, back, menu, f5, TAB, back, menu, f5];
+    let told = told(view, &all);
+    assert_eq!(
+        told,
+        [
+            "has a",
+            "has ",
+            "back",
+            "inner menu",
+            "first",
+            "back",
+            "menu",
+            "first"
+        ]
+    );
+}

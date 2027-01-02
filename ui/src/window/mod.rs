@@ -2406,6 +2406,14 @@ impl Window {
         Ok(true)
     }
 
+    /// Have the compositor say when it has shown the window as it is, with nothing new on it.
+    pub(crate) fn ask_for_frame(&mut self) -> Result<(), SurfaceError> {
+        let wl_surface = self.surface.wl_surface();
+        wl_surface.frame(&self.qh, self.surface.target());
+        wl_surface.commit();
+        self.conn.flush().map_err(socket_error)
+    }
+
     /// Whether all icons that were looked for are drawn and painted, or will not be. Of one that
     /// has only just come this waits a moment for the news.
     #[must_use]

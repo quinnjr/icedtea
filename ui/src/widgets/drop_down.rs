@@ -329,7 +329,7 @@ impl DropDownC {
     /// the button.
     fn rebuild_rows(&mut self) {
         let selected = self.items.get(self.selected).map(|item| &*item.text);
-        crate::widgets::set_text(&self.label, selected.unwrap_or_default());
+        crate::widgets::set_name(&self.label, selected.unwrap_or_default());
         let mut pointers = std::mem::take(&mut self.row_pointers).into_iter();
         let mut pressed = None;
         for row in self.rows.drain(..) {
@@ -341,7 +341,7 @@ impl DropDownC {
         for &index in &self.filtered {
             let row = Node::with_classes("row", &["activatable"]);
             if let Some(item) = self.items.get(index) {
-                crate::widgets::set_text(&row, &item.text);
+                crate::widgets::set_name(&row, &item.text);
             }
             // The one that is selected, wherever the keyboard goes.
             row.set_state(PseudoStates::CHECKED, index == self.selected);

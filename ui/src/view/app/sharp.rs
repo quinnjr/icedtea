@@ -112,11 +112,14 @@ fn shown<Msg: Clone + 'static>(
     // In the corner of the window, and not in the middle.
     let page = move |model: &()| {
         let rest = box_(Orientation::Vertical, []).vexpand(true);
-        box_(Orientation::Vertical, [view(model), rest]).class("page")
+        box_(Orientation::Vertical, [view(model), rest])
+            .class("page")
+            .halign(Align::Fill)
     };
     let app = App::new((), |(), _| Cmd::None, page)
         .with_sheet(CompiledSheet::compile(&css))
         .with_fonts(FontDatabase::probe_only())
+        .with_root_width_capped(true)
         .with_icons(icons);
     let mut app = app;
     app.painting = Painting::Check;
@@ -125,6 +128,61 @@ fn shown<Msg: Clone + 'static>(
     Picture {
         width: scale.buffer_size(SIZE).0 as usize,
         bytes: frames.pop().expect("the last frame"),
+    }
+}
+
+/// A name that is too long for its menu, or for the list or the button of a drop-down, ends with
+/// "…" before the edge, and a short one is there as it is.
+// Mutation check: have a menu, or the list or the button of a drop-down, say it by `set_text`.
+#[test]
+fn a_long_name_ends_before_the_edge() {
+    use crate::widgets::drop_down::drop_down;
+    use crate::widgets::popover::PopoverExt as _;
+    use crate::widgets::popover_menu::{popover_menu, popover_menu_item};
+    const LONG: &str =
+        "iiiiiiiiii iiiiiiiiii iiiiiiiiii iiiiiiiiii iiiiiiiiii iiiiiiiiii iiiiiiiiii";
+    fn menu(name: &str) -> View<()> {
+        popover_menu([popover_menu_item(name)])
+            .has_arrow(false)
+            .halign(Align::Fill)
+    }
+    fn list(name: &str) -> View<()> {
+        drop_down(&[name]).halign(Align::Fill)
+    }
+    fn open(name: &str) -> View<()> {
+        list(name).prop(
+            crate::view::PropName::Expanded,
+            crate::view::Prop::Bool(true),
+        )
+    }
+    let css = "button, row { padding: 4px 10px; min-height: 16px; } row { margin-top: 2px; }";
+    type Shows = fn(&()) -> View<()>;
+    let views: [[Shows; 2]; 3] = [
+        [|()| menu(LONG), |()| menu("iii")],
+        [|()| list(LONG), |()| list("iii")],
+        [|()| open(LONG), |()| open("iii")],
+    ];
+    for scale in std::iter::once(Scale::from_120ths(120)).chain(SCALES) {
+        for (at, [long, short]) in views.into_iter().enumerate() {
+            let lines = |view| {
+                let picture = shown(scale, css, view, Vec::new());
+                let has_ink = |x: &usize| picture.column(*x).iter().any(|pixel| pixel[0] < 128);
+                let inked: Vec<usize> = (0..picture.width).filter(has_ink).collect();
+                (inked[0], inked[inked.len() - 1])
+            };
+            let edge = |x: u32| scale.edge(x as f32) as usize;
+            let (start, end) = lines(long);
+            assert_eq!(start / edge(10).max(1), 1, "{scale:?} {at}: {start}");
+            let room = edge(SIZE.0 - 20)..edge(SIZE.0 - 10) + 1;
+            assert!(room.contains(&end), "{scale:?} {at}: {end} in {room:?}");
+            // Three letters, and nothing after them.
+            let (start, end) = lines(short);
+            let wide = end - start;
+            assert!(
+                (edge(4)..edge(12)).contains(&wide),
+                "{scale:?} {at}: {wide}"
+            );
+        }
     }
 }
 

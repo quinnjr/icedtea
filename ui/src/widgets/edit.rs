@@ -618,6 +618,13 @@ impl TextEditState {
         anchor.min(cursor)..anchor.max(cursor)
     }
 
+    /// Have all of the text selected, and the caret behind it.
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.buffer.len();
+        self.sync_selection_node();
+    }
+
     fn sync_selection_node(&mut self) {
         let has = !self.selection().is_empty();
         match (has, self.selection_node.take()) {
@@ -2074,6 +2081,14 @@ mod tests {
         }));
         edit.set_text("bye", &mut hx.cx());
         assert_eq!(edit.preedit, None);
+        // It has been told of the last word only now, and the next one has begun.
+        edit.apply_ime_preedit(Some(Preedit {
+            text: "next".into(),
+            cursor_begin: 4,
+            cursor_end: 4,
+        }));
+        edit.set_text("bye", &mut hx.cx());
+        assert!(edit.preedit.is_some());
     }
 
     /// Mutation check: start at the top.

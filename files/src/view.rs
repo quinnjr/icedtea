@@ -2,6 +2,7 @@
 //! details of the one that is selected.
 
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,23 +17,26 @@ use icedtea_ui::widgets::image::{ImageExt, image_named};
 use icedtea_ui::widgets::label::LabelExt;
 use icedtea_ui::widgets::picture::picture_sized;
 use icedtea_ui::widgets::popover::PopoverExt;
-use icedtea_ui::widgets::popover_menu::{PopoverMenuItemExt, popover_menu, popover_menu_item};
+use icedtea_ui::widgets::popover_menu::{
+    PopoverMenuItemExt, menu_name, popover_menu, popover_menu_item,
+};
 use icedtea_ui::widgets::toggle_button::ToggleButtonExt;
 use icedtea_ui::widgets::types::{Orientation, Policy};
 use icedtea_ui::window::keyboard::{KeyEvent, Mods};
 use icedtea_ui::window::pointer::BTN_RIGHT;
 use xkbcommon::xkb::keysyms;
 
-use crate::core::{Choice, Layout, Msg, Reading, State};
-use crate::listing::{By, Entry, Id};
-use crate::names::{shown, told_apart};
+use crate::core::{Choice, Layout, Msg, On, Reading, State};
+use crate::listing::{By, Entry, Id, Order};
+use crate::names::{short, shown, told_apart};
 use crate::open::Question;
-use crate::places::{COMPUTER, way_to};
+use crate::places::{COMPUTER, Place};
 use crate::words;
 
 /// Sizes of mockup B, in px.
 const SIDEBAR_PX: i32 = 180;
 const PANEL_PX: i32 = 230;
+const SEARCH_PX: i32 = 210;
 pub const ROW_PX: i32 = 36;
 pub const TILE: (i32, i32) = (118, 126);
 /// Of a tile, what is around its content, the icon, and the room between that and the name.
@@ -55,15 +59,36 @@ const MENU_ROW_PX: u32 = 32;
 const MENU_PADDING_PX: u32 = 10;
 const MENU_PX: u32 = 220;
 
-/// Of the way to a folder that is long, the first and so many of the last are shown.
-const LAST_CRUMBS: usize = 3;
+/// Of the folders that lead here: how long the name of each is at most, what is between two of
+/// them, and the button for those that there is no room for.
+const CRUMB_CHARS: i32 = 20;
+pub const SEPARATOR_PX: i32 = 14;
+const MORE_PX: i32 = 30;
+/// The border and the padding of what they are in, and of each.
+const CRUMBS_PADDING: i32 = 10;
+const CRUMB_PADDING: i32 = 18;
 
-/// The middle of the window, by which the menu is placed.
+/// All of the window.
+pub const WINDOW: &str = "window";
+/// The places.
+pub const SIDEBAR: &str = "sidebar";
+/// The middle of the window.
 pub const MIDDLE: &str = "middle";
 /// The bar with what can be done.
 pub const COMMANDS: &str = "commands";
 /// The button that answers a question with no.
 pub const REFUSE: &str = "refuse";
+/// The field that filters them.
+pub const SEARCH: &str = "search";
+/// That, and the button that clears it.
+pub const SEARCH_BOX: &str = "search_box";
+/// What has the folders that lead here in it, and the button for the rest of them.
+pub const CRUMBS: &str = "crumbs";
+pub const MORE: &str = "more";
+/// The field for the way to a folder.
+pub const PATH: &str = "path";
+/// What the items are scrolled in.
+pub const SCROLLER: &str = "scroller";
 /// The items, in either layout.
 pub const ITEMS: &str = "items";
 
@@ -125,10 +150,11 @@ pub fn view(state: &State) -> View<Msg> {
         way(state),
         row(parts).vexpand(true).valign(Align::Fill),
     ])
-    .id("window")
+    .id(WINDOW)
     .vexpand(true)
     .valign(Align::Fill)
     .on_key(key)
+    .on_key_declined(declined)
 }
 
 /// Above the items, which stay in view: what it asks of is among them.
@@ -153,7 +179,8 @@ fn question(question: &Question, can_agree: bool) -> View<Msg> {
     .accessible_name(&question.text)
 }
 
-/// What a key does wherever the focus is. The rest is with what has it.
+/// What a key does wherever the focus is, also in a field. The rest is with what has it, or with
+/// [`declined`].
 fn key(key: &KeyEvent) -> Option<Msg> {
     let mods = key.mods & (Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::LOGO);
     let sym = key.keysym.raw();
@@ -170,15 +197,33 @@ fn key(key: &KeyEvent) -> Option<Msg> {
             keysyms::KEY_1 => Some(Msg::Show(Layout::Icons)),
             keysyms::KEY_2 => Some(Msg::Show(Layout::Details)),
             keysyms::KEY_3 => Some(Msg::TogglePanel),
+            keysyms::KEY_h => Some(Msg::ToggleHidden),
+            keysyms::KEY_f => Some(Msg::AskFilter),
+            keysyms::KEY_l => Some(Msg::AskPath),
             _ => None,
         };
     }
     match sym {
-        keysyms::KEY_BackSpace if mods.is_empty() => Some(Msg::Back),
         keysyms::KEY_F5 if mods.is_empty() => Some(Msg::Reload),
         keysyms::KEY_Escape => Some(Msg::Deselect),
         _ => None,
     }
+}
+
+/// What a key does that what has the focus has no use for.
+fn declined(key: &KeyEvent) -> Option<Msg> {
+    let mods = key.mods & (Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::LOGO);
+    match key.keysym.raw() {
+        _ if asks_for_menu(key) => Some(Msg::MenuWanted),
+        keysyms::KEY_BackSpace if mods.is_empty() => Some(Msg::Back),
+        _ => None,
+    }
+}
+
+/// The same in a field: with nothing to delete it leads to no other folder, and the menu of the
+/// items is not that of the text.
+fn declined_by_field(key: &KeyEvent) -> Option<Msg> {
+    declined(key).map(|_| Msg::Nothing)
 }
 
 fn icon_button(button: View<Msg>, icon: &str, name: &str) -> View<Msg> {
@@ -229,6 +274,29 @@ fn commands(state: &State) -> View<Msg> {
     .id(COMMANDS)
 }
 
+/// The id of the node of a folder that leads here.
+#[must_use]
+pub fn node_of_crumb(path: &Path) -> String {
+    format!("crumb {}", told_apart(path.as_os_str()))
+}
+
+/// How wide the button for the rest of them may be, before it was seen.
+pub const MORE_GUESS: i32 = MORE_PX + CRUMB_PADDING;
+
+/// How wide the one of this name may be, before it was seen.
+#[must_use]
+pub fn crumb_px(name: &str) -> i32 {
+    let chars = name.chars().take(CRUMB_CHARS as usize);
+    let wide = |c: char| if u32::from(c) < 0x1100 { 8 } else { 16 };
+    chars.map(wide).sum::<i32>().min(CRUMB_CHARS * 8) + CRUMB_PADDING
+}
+
+/// How much room there is for them in what is so wide.
+#[must_use]
+pub fn crumbs_room(width: f32) -> i32 {
+    width as i32 - CRUMBS_PADDING
+}
+
 /// Back, Forward, Up, and the folders that lead here.
 fn way(state: &State) -> View<Msg> {
     let step = |id, icon, name, can, msg| {
@@ -260,24 +328,33 @@ fn way(state: &State) -> View<Msg> {
             Msg::Up,
         ),
     ];
-    let way = way_to(&state.folder, &state.home);
-    let hidden = 1..way.len().saturating_sub(LAST_CRUMBS).max(1);
+    let (way, hidden) = state.way();
     let mut crumbs = Vec::new();
-    for (at, (name, path)) in way.iter().enumerate() {
-        if hidden.contains(&at) {
-            if at == hidden.start {
-                crumbs.push(text("› …").class("dim").key("hidden"));
-            }
-            continue;
-        }
+    if hidden > 0 {
+        let more = w::button_from(text("…")).class("flat").id(MORE).key("more");
+        crumbs.push(
+            more.valign(Align::Center)
+                .width_request(MORE_PX)
+                .tooltip("The folders above")
+                .accessible_name("The folders above")
+                .on_click(Msg::AboveAsked),
+        );
+    }
+    for (at, (name, path)) in way.iter().enumerate().skip(hidden) {
         if at > 0 {
-            crumbs.push(text("›").class("dim").key(format!("before {at}")));
+            let separator = text("›").class("dim").xalign(0.5);
+            crumbs.push(
+                separator
+                    .width_request(SEPARATOR_PX)
+                    .key(format!("before {at}")),
+            );
         }
-        let name = text(name).max_width_chars(20);
+        let name = text(name).max_width_chars(CRUMB_CHARS);
         crumbs.push(
             w::button_from(name)
                 .class("flat")
                 .valign(Align::Center)
+                .id(&node_of_crumb(path))
                 .key(format!("{at}"))
                 .on_click(Msg::Go(path.clone())),
         );
@@ -285,16 +362,64 @@ fn way(state: &State) -> View<Msg> {
     let crumbs = w::scrolled_window(from_start(crumbs).valign(Align::Center))
         .hscrollbar_policy(Policy::External)
         .vscrollbar_policy(Policy::Never);
+    let crumbs = match state.typed() {
+        Some(text) => path_field(text),
+        None => crumbs.id(CRUMBS).key(CRUMBS),
+    };
     row([
         row(steps).halign(Align::Start),
         crumbs
-            .id("crumbs")
             .hexpand(true)
             .halign(Align::Fill)
             .valign(Align::Center),
+        search(state),
     ])
     .spacing(8)
     .id("way")
+}
+
+/// The way to a folder, to be typed.
+fn path_field(text: &str) -> View<Msg> {
+    use icedtea_ui::widgets::entry::EntryExt;
+    let field = w::entry(text)
+        .id(PATH)
+        .hexpand(true)
+        .selects_all(true)
+        .accessible_name("The way to a folder")
+        .on_change(|text| Msg::Typed(text.to_owned()))
+        .on_activate(Msg::GoToTyped);
+    let field = row([field]).key("path_box");
+    field.on_key_declined(declined_by_field)
+}
+
+/// What the names of the items have to have in them.
+fn search(state: &State) -> View<Msg> {
+    use icedtea_ui::widgets::entry::EntryExt;
+    let filter = &state.order.filter;
+    let field = w::search_entry(filter)
+        .placeholder("Search this folder")
+        .id(SEARCH)
+        .hexpand(true)
+        .accessible_name("Search this folder")
+        .on_change(|text| Msg::Filter(text.to_owned()))
+        .on_activate(Msg::LeaveFilter);
+    let clear = icon_button(
+        View::new(Kind::Button),
+        "edit-clear-symbolic",
+        "Clear the search",
+    );
+    let clear = clear.id("clear").on_click(Msg::ClearFilter);
+    let clear = (!filter.is_empty()).then_some(clear);
+    row([field].into_iter().chain(clear))
+        .width_request(SEARCH_PX)
+        .hexpand(false)
+        .valign(Align::Center)
+        .id(SEARCH_BOX)
+        .on_key(|key| {
+            let is_down = key.keysym.raw() == keysyms::KEY_Down;
+            is_down.then_some(Msg::LeaveFilter)
+        })
+        .on_key_declined(declined_by_field)
 }
 
 /// What is beside the items, from the top: in a low window it is scrolled, not pressed together.
@@ -322,7 +447,7 @@ fn sidebar(state: &State) -> View<Msg> {
         .filter(|(_, path)| **path != *state.home || state.folder == *path)
         .map(|(at, _)| at);
     let places = state.places.iter();
-    let places = places.map(|place| place_row(&place.name, place.icon));
+    let places = places.map(own_row);
     let paths: Vec<_> = state
         .places
         .iter()
@@ -354,8 +479,47 @@ fn sidebar(state: &State) -> View<Msg> {
             .on_item_activated(move |_| Msg::Go(top.clone())),
     ];
     beside(parts, 0, SIDEBAR_PX)
-        .id("sidebar")
+        .id(SIDEBAR)
         .halign(Align::Start)
+        .on_pointer_down_with_button(|x, y, button| match button {
+            BTN_RIGHT => Msg::MenuAsked(SIDEBAR, x, y),
+            _ => Msg::Nothing,
+        })
+}
+
+/// The id of a place's node.
+#[must_use]
+pub fn node_of_place(path: &Path) -> String {
+    format!("place {}", told_apart(path.as_os_str()))
+}
+
+/// A place, which has a menu if the user has added it.
+fn own_row(place: &Place) -> View<Msg> {
+    let node = node_of_place(&place.path);
+    let row = place_row(&place.name, place.icon).id(&node).key(node);
+    if !place.is_own {
+        return row;
+    }
+    let (of_press, of_key) = (place.path.clone(), place.path.clone());
+    row.on_pointer_down_with_button(move |_, _, button| match button {
+        BTN_RIGHT => Msg::PressedOn(On::Place(of_press.clone())),
+        _ => Msg::Nothing,
+    })
+    .on_key(move |key| match key.keysym.raw() {
+        _ if asks_for_menu(key) => Some(Msg::PlaceMenuWanted(of_key.clone())),
+        keysyms::KEY_Delete => Some(Msg::RemovePlace(of_key.clone())),
+        _ => None,
+    })
+}
+
+/// Whether it is the key of the menus, or what stands for it on a keyboard that has none.
+fn asks_for_menu(key: &KeyEvent) -> bool {
+    let mods = key.mods & (Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::LOGO);
+    match key.keysym.raw() {
+        keysyms::KEY_Menu => mods.is_empty(),
+        keysyms::KEY_F10 => mods == Mods::SHIFT,
+        _ => false,
+    }
 }
 
 fn place_row(name: &str, icon: &str) -> View<Msg> {
@@ -431,7 +595,8 @@ impl Cells {
 }
 
 /// The id of an item's node.
-fn node_of(id: &Id) -> String {
+#[must_use]
+pub fn node_of(id: &Id) -> String {
     format!("item {}", told_apart(id))
 }
 
@@ -443,11 +608,11 @@ fn items_of(state: &State) -> View<Msg> {
         id: match state.listed() {
             Some(folder) => {
                 let folder = Arc::clone(folder);
-                Rc::new(move |at| folder.entries().get(at).map(|entry| Arc::clone(&entry.id)))
+                Rc::new(move |at| folder.at(at).map(|entry| Arc::clone(&entry.id)))
             }
             None => Rc::new(|_| None),
         },
-        cells: &|at| Cells::of(&entries[at], state),
+        cells: &|at| Cells::of(entries[at], state),
         in_view: state.in_view(),
         columns: &columns_of(state),
     };
@@ -460,9 +625,10 @@ fn items_of(state: &State) -> View<Msg> {
         Reading::Counting(count) => Some(format!("{}…", words::items(*count))),
         Reading::Waiting => Some("This place does not answer.".to_owned()),
         Reading::Refused(why) => Some(why.clone()),
-        Reading::Done(folder) if folder.entries().is_empty() => {
-            Some("This folder is empty.".to_owned())
-        }
+        Reading::Done(folder) if folder.is_empty() => Some(match &*folder.order.filter {
+            "" => "This folder is empty.".to_owned(),
+            filter => format!("Nothing here has “{}” in its name.", short(filter.as_ref())),
+        }),
         Reading::Done(_) => None,
     };
     // The list stays also while there is nothing in it, and keeps the keyboard.
@@ -478,17 +644,19 @@ fn items_of(state: &State) -> View<Msg> {
     let reveal = reveal.as_ref().map(node_of).unwrap_or_default();
     parts.push(
         w::scrolled_window(content)
-            .id("scroller")
+            .id(SCROLLER)
             .hscrollbar_policy(Policy::Never)
             .hexpand(true)
             .vexpand(true)
             .halign(Align::Fill)
             .valign(Align::Fill)
             .scroll_reset(&format!(
-                "{:?} {}",
+                "{:?} {} {}",
                 state.layout,
-                told_apart(state.folder.as_os_str())
+                told_apart(state.folder.as_os_str()),
+                filter_of(state)
             ))
+            .scroll_shift(state.shift)
             .scroll_to(&reveal)
             .scroll_request(*times)
             .on_scrolled(Msg::Scrolled),
@@ -499,9 +667,14 @@ fn items_of(state: &State) -> View<Msg> {
         .vexpand(true)
         .valign(Align::Fill)
         .on_pointer_down_with_button(|x, y, button| match button {
-            BTN_RIGHT => Msg::MenuAsked(x, y),
+            BTN_RIGHT => Msg::MenuAsked(MIDDLE, x, y),
             _ => Msg::Nothing,
         })
+}
+
+/// What the items that are shown have in their names.
+fn filter_of(state: &State) -> &str {
+    state.listed().map_or("", |folder| &folder.order.filter)
 }
 
 /// The items, as `layout` has them.
@@ -585,7 +758,7 @@ pub fn tiles_per_line(width: u32, has_panel: bool) -> usize {
 fn grip(part: View<Msg>, id: &Id) -> View<Msg> {
     let id = Arc::clone(id);
     part.on_pointer_down_with_button(move |_, _, button| match button {
-        BTN_RIGHT => Msg::PressedOn(Arc::clone(&id)),
+        BTN_RIGHT => Msg::PressedOn(On::Item(Arc::clone(&id))),
         _ => Msg::Nothing,
     })
 }
@@ -660,10 +833,10 @@ fn table_row(id: &Id, cells: &Cells, columns: &[(By, i32)]) -> View<Msg> {
 
 fn heads(state: &State) -> View<Msg> {
     let head = |by: By| {
-        let is_by = state.sorting.by == by;
+        let is_by = state.order.sorting.by == by;
         let mut parts = vec![text(by.title())];
         if is_by {
-            let arrow = match state.sorting.is_reversed {
+            let arrow = match state.order.sorting.is_reversed {
                 true => "pan-down-symbolic",
                 false => "pan-up-symbolic",
             };
@@ -674,7 +847,7 @@ fn heads(state: &State) -> View<Msg> {
             _ => from_start(parts),
         };
         let content = content.spacing(4).hexpand(true);
-        let order = match (is_by, state.sorting.is_reversed) {
+        let order = match (is_by, state.order.sorting.is_reversed) {
             (false, _) => "",
             (true, false) => ", sorted",
             (true, true) => ", sorted from the last",
@@ -758,29 +931,35 @@ fn details(state: &State, entry: &Entry) -> Vec<View<Msg>> {
     parts
 }
 
-/// The right-click menu with these rows, the order that there is marked.
+/// The right-click menu with these rows, what there is of `order` marked.
 #[must_use]
-pub fn menu(choices: &[Choice], sorted_by: By) -> View<Msg> {
+pub fn menu(choices: &[Choice], order: &Order) -> View<Msg> {
     let chosen = choices.to_vec();
+    let row = |name: &str, is_on: bool| {
+        let item = popover_menu_item(name);
+        if is_on {
+            item.icon(IconRef::Theme {
+                name: Rc::from("object-select-symbolic"),
+            })
+        } else {
+            item
+        }
+    };
     let rows = choices.iter().map(|choice| match choice {
-        Choice::Open(_) => popover_menu_item("Open"),
+        Choice::Open(_) | Choice::Go(_) => popover_menu_item("Open"),
+        Choice::Above(name, _) => popover_menu_item(&menu_name(name)),
+        Choice::AddPlace(_) => popover_menu_item("Add to sidebar"),
+        Choice::RemovePlace(_) => popover_menu_item("Remove from sidebar"),
         Choice::SortBy(by) => {
-            let is_by = *by == sorted_by;
-            let by = match by {
+            let name = match by {
                 By::Name => "name",
                 By::Changed => "date changed",
                 By::Type => "type",
                 By::Size => "size",
             };
-            let item = popover_menu_item(&format!("Sort by {by}"));
-            if is_by {
-                item.icon(IconRef::Theme {
-                    name: Rc::from("object-select-symbolic"),
-                })
-            } else {
-                item
-            }
+            row(&format!("Sort by {name}"), *by == order.sorting.by)
         }
+        Choice::Hidden => row("Show hidden files", order.has_hidden),
     });
     let menu = popover_menu(rows)
         .has_arrow(false)
@@ -805,8 +984,8 @@ mod tests {
     use crate::app::{MIN_SIZE, SIZE};
     use crate::core::tests::{answer, state};
     use crate::core::{Effect, update};
-    use crate::listing::What;
     use crate::listing::tests::entry;
+    use crate::listing::{Sorting, What};
     use crate::open::Plan;
     use crate::style::{Look, sheet_in};
     use icedtea_registry_schema::ColorScheme;
@@ -1060,8 +1239,9 @@ mod tests {
             let read = m.read();
             let entries = vec![entry(name, What::File, 1, 0), entry("b", What::File, 1, 0)];
             answer(&mut m, vec![read], entries);
-            let mut ids = m.shown().iter().map(|entry| Arc::clone(&entry.id));
-            m.selected = ids.find(|id| id.len() > 1);
+            let shown_all = m.shown().into_iter();
+            let ids: Vec<_> = shown_all.map(|entry| Arc::clone(&entry.id)).collect();
+            m.selected = ids.into_iter().find(|id| id.len() > 1);
             m.places[0].name = shown(name.as_ref());
             // With the fonts of the machine, as the usual ones have none of the high letters.
             let probe = probe_with(m, (1000, 600), ColorScheme::Dark, FontDatabase::new());
@@ -1101,7 +1281,7 @@ mod tests {
     #[test]
     fn a_click_is_told_with_what_was_clicked() {
         let mut m = filled(Layout::Icons);
-        let entries = m.shown().to_vec();
+        let entries: Vec<Entry> = m.shown().into_iter().cloned().collect();
         let items = Items {
             length: entries.len(),
             folder: String::new(),
@@ -1258,7 +1438,7 @@ mod tests {
                 let mut m = filled(layout);
                 let read = m.read();
                 answer(&mut m, vec![read], vec![entry(name, What::File, 5, 0)]);
-                let parts = details(&m, &m.shown()[0]);
+                let parts = details(&m, m.shown()[0]);
                 let label = parts
                     .iter()
                     .find(|part| part.props.str(PropName::Id) == Some("name"));
@@ -1279,6 +1459,7 @@ mod tests {
                     name: format!("Place {at}"),
                     icon: "folder-symbolic",
                     path: format!("/home/me/{at}").into(),
+                    is_own: false,
                 });
             }
             update(&mut m, Msg::Size(MIN_SIZE.0, height));
@@ -1297,12 +1478,148 @@ mod tests {
         assert!(all.len() == 4 && all.windows(2).all(|two| two[0].0 + two[0].1 <= two[1].0));
     }
 
+    /// A word that is being composed filters nothing until it is finished, and stays as it is while
+    /// the items change below it: by what was finished before, which may be there late.
+    // Mutation check: say the word of `ImePreedit` by `Change`.
+    #[test]
+    fn a_word_is_composed_while_the_items_are_filtered() {
+        use icedtea_ui::view::ScriptStep;
+        use icedtea_ui::window::{InputEvent, SurfaceTarget};
+        use std::cell::{Cell, RefCell};
+        let m = filled(Layout::Icons);
+        let size = (1000, 600);
+        let field = {
+            let probe = probe(filled(Layout::Icons), size, ColorScheme::Light);
+            let mut nodes = probe.root().descendants();
+            let is_it = |node: &Node| node.id().is_some_and(|id| id.as_str() == SEARCH);
+            let field = nodes.find(is_it).expect("the field");
+            probe.allocation(&field).expect("a place").border_box
+        };
+        let all = m.shown().len();
+        let first = m.shown()[0].id.to_string_lossy().into_owned();
+        let (late, seen) = (RefCell::new(None), Rc::new(RefCell::new(Vec::new())));
+        let has_come = Cell::new(false);
+        let told = Rc::clone(&seen);
+        let change = move |m: &mut State, msg: Msg| {
+            // What is arranged comes when it is said so.
+            let msg = match msg {
+                Msg::Nothing => {
+                    has_come.set(true);
+                    late.take().expect("it is to be arranged")
+                }
+                msg => msg,
+            };
+            for effect in update(m, msg) {
+                if let Effect::Arrange {
+                    number,
+                    folder,
+                    order,
+                    ..
+                } = effect
+                {
+                    let folder = Arc::new(folder.arranged(order, None));
+                    late.replace(Some(Msg::Arranged { number, folder }));
+                }
+            }
+            let now = (m.order.filter.to_string(), m.shown().len(), has_come.get());
+            told.borrow_mut().push(now);
+            Cmd::None
+        };
+        let word = |text: &str| {
+            ScriptStep::Event(InputEvent::ImePreedit {
+                text: text.into(),
+                cursor_begin: -1,
+                cursor_end: -1,
+            })
+        };
+        let steps = vec![
+            ScriptStep::Event(InputEvent::KeyboardEnter {
+                serial: 1,
+                target: SurfaceTarget::Window,
+            }),
+            word("WW"),
+            ScriptStep::Capture,
+            ScriptStep::Event(InputEvent::ImeCommit(first.as_str().into())),
+            ScriptStep::Capture,
+            word("WWWW"),
+            ScriptStep::Capture,
+            ScriptStep::Message(Msg::Nothing),
+            ScriptStep::Capture,
+        ];
+        let look = Look {
+            scheme: ColorScheme::Light,
+            ..Look::default()
+        };
+        let frames = App::new(m, change, view)
+            .with_autofocus_id(SEARCH)
+            .with_sheet(sheet_in(ThemeEnv::default(), &look))
+            .with_fonts(FontDatabase::probe_only())
+            .with_icons(IconTheme::with_name_and_roots("hicolor", vec![]))
+            .run_offscreen(size, Rc::new(ManualClock::new()), steps)
+            .expect("it runs");
+        // Nothing is heard of the words.
+        assert_eq!(
+            *seen.borrow(),
+            [(first.clone(), all, false), (first, 1, true)]
+        );
+        // What is left of the button that comes with the filter.
+        let part = |frame: usize| {
+            let (x, y) = (field.x as u32, field.y as u32);
+            let (wide, high) = (field.width as u32 - 60, field.height as u32);
+            let at = move |y| (x..x + wide).map(move |x| (x, y));
+            let all = (y..y + high).flat_map(at);
+            all.map(|(x, y)| frames.pixel(frame, x, y))
+                .collect::<Vec<_>>()
+        };
+        assert!(part(1) != part(2), "the word is not seen");
+        assert!(part(2) == part(3), "the word is not as it was");
+    }
+
+    /// A long name ends within its line of the menu, and one with a `_` is said as it is.
+    // Mutation checks: have `_` be that of a mnemonic; cut the name off where the menu ends.
+    #[test]
+    fn a_name_in_the_menu_is_that_of_the_folder() {
+        let above = |name: &str| Choice::Above(name.to_owned(), "/".into());
+        let choices = [above("a_b"), above(&"a rather long name ".repeat(9))];
+        let all = menu(&choices, &Order::default());
+        let Some(Prop::Items(items)) = all.children[0].props.get(PropName::Menus) else {
+            panic!("no lines");
+        };
+        assert_eq!(&*items[0].text, "a__b");
+        let shown = move |_: &()| menu(&choices, &Order::default());
+        let size = (MENU_PX, 2 * MENU_ROW_PX + MENU_PADDING_PX);
+        let sheet = sheet_in(ThemeEnv::default(), &Look::default());
+        let icons = IconTheme::with_name_and_roots("hicolor", vec![]);
+        let probe = App::new((), |(), _| Cmd::None, shown)
+            // As a popup is.
+            .with_root_width_capped(true)
+            .probe(
+                size,
+                sheet,
+                FontDatabase::probe_only(),
+                icons,
+                Rc::new(ManualClock::new()),
+            )
+            .expect("laid out");
+        let nodes = probe.root().descendants();
+        let labels: Vec<_> = nodes.filter(|node| &*node.name() == "label").collect();
+        assert_eq!(labels.len(), 2);
+        for label in labels {
+            let line = label.parent().expect("its line");
+            let line = probe.allocation(&line).expect("a place").content_box;
+            let label = probe.allocation(&label).expect("a place").border_box;
+            let end = line.x + line.width;
+            assert!(label.x + label.width <= end, "{label:?} in {line:?}");
+            assert!(end < MENU_PX as f32, "{line:?}");
+        }
+    }
+
     /// The order that there is has a mark in the menu that is no letter: not every font has one.
     // Mutation check: have it in the text.
     #[test]
     fn the_order_is_marked_with_an_icon() {
         let choices = [By::Name, By::Size].map(Choice::SortBy);
-        let menu = menu(&choices, By::Size);
+        let menu = menu(&choices, &Sorting::by(By::Size).into());
         let items = menu.children[0].props.get(PropName::Menus);
         let Some(Prop::Items(items)) = items else {
             panic!("{items:?}");

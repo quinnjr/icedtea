@@ -64,7 +64,7 @@ selection, and then the Menu key opens the menu of the folder.
 ```text
  UI thread, one per window       messages       GIO thread (one)      workers (4)
  state ─ update ─ view   ◀──── Inbox ────   volumes, mounts,      list, stat, sort,
-        │                                   monitors, GVfs        GVfs calls
+        │                                   GVfs                  GVfs calls
         └────────────── requests ─────────▶        │                   │
                                             operation thread: file-ops, one at a time per drive
 ```
@@ -93,6 +93,8 @@ selection, and then the Menu key opens the menu of the folder.
 | Cost | 68 lines more in `cargo tree`, 26 s more to build, about 8 MB more memory once volumes are watched | thousands of lines of ours |
 
 The crate wants Rust 1.92, the workspace has 1.100. Arch has GLib in every install.
+
+GIO comes in with the first step that needs it: the trash's view (5a). Nothing of 1b does.
 
 **Its loop beside ours.** One thread of its own runs GLib's **global default context**, and pushes
 none of its own. No other thread may run that context. GLib asks for this: its volume monitor speaks
@@ -195,14 +197,36 @@ A real disk with a cold cache is slower and has not been measured. Step 3 does.
   (U+202E makes `exe.pdf` of `fdp.exe`) appear as visible signs, in the list, in questions, in
   notifications and to the screen reader. One function does it, and views take only its result.
 
-**Watching.** A `GFileMonitor` watches each folder that a window shows, and nothing below it.
+**Watching.** An inotify of its own, through `rustix`, watches each folder that a window shows, and
+nothing below it. It was to be a `GFileMonitor`, until GLib's source was read (2.88.0): all monitors
+of a process share one inotify, and `_ih_sub_add` (`gio/inotify/inotify-helper.c`) holds its lock,
+`inotify_lock`, while `_ik_watch` calls `inotify_add_watch`. That call looks the path up, and on a
+network disk that is gone it never returns. Every other monitor would be waiting for that lock then,
+in every window. So one folder that hangs would end watching for all.
 
-- Changes are gathered for 100 ms and applied by name. More than 1 000 at once means listing anew.
-- The kernel can drop events when its queue is full, and gives out a limited number of watches. In
-  both cases the window lists anew when it gets the focus, and F5 always does.
-- On network places events may not come at all. The same two rules cover them.
-- The selection and what is at the top of the view survive, as both go by id. While the pointer moves
-  or a button is down, a change waits until the pointer has been still for 300 ms.
+- **The thread that reads a folder asks for the watch first**, so that nothing is missed in between,
+  and waits for changes once it is done. If the watch hangs, so would the reading: that is the same
+  thread, with the same rules. No window waits for it, and no second one is started for the same.
+- Changes are gathered for 100 ms and applied by name. If they do not end, the time doubles each
+  time, up to a second. More than 1 000 at once means listing anew, and that rests for ten times as
+  long as the last listing took, from one second to sixty.
+- **The next change is asked for only once the last one was seen**, by the compositor's frame
+  callback. So a window that is minimised, covered, on another workspace or behind the lock does
+  nothing, whatever happens in its folder. The kernel keeps the events until then, and if it drops
+  some, the folder is listed anew. A callback can be lost, so input and a new size count as well.
+- The folder itself moved, deleted, unmounted or replaced by another: it is listed anew, which leads
+  to the nearest one above that is there.
+- Nothing tells of a disk that is mounted over the folder, or of another folder at its path since
+  one above was renamed. So when the window gets the focus, or is seen again, the thread that
+  watches compares the device and the number of the folder with what is at the path now.
+- The kernel gives out a limited number of watches. Without one the window lists anew when it gets
+  the focus, and F5 always does.
+- **inotify knows nothing of what another computer changes on a network folder.** The same two rules
+  cover it: the focus, and F5. This goes for NFS, SMB, AFS, Ceph, 9P and all of FUSE.
+- The selection and what is at the top of the view survive, as both go by id, and a new name is
+  followed, unless there is something by the old one again: programs that save put the old version
+  aside that way. While the pointer moves or a button is down, a change waits until the pointer has been
+  still for 300 ms.
 
 ## File operations
 
@@ -610,6 +634,12 @@ Everything works without a pointer, and each step is done only when that holds f
 | Menu, Shift+F10 | Context menu at the active item, or of the folder if nothing is selected |
 | Super+E | Files, from anywhere |
 
+In a text field the keys are those of its text. What the field has no use for does nothing there:
+Backspace with nothing left to delete leads to no other folder, and Menu opens no menu of the items.
+Only Escape, F5, Down in the search, Alt with an arrow and what has Ctrl and is not for text go on
+to the window. Escape in an empty search leads back to the list, which stays where it was scrolled
+to.
+
 **What the screen reader gets is a list with position and count**: "report.pdf, PDF document, 2 MB,
 yesterday, 3 of 412". Our library (`accesskit_atspi_common`) has no AT-SPI table interface, so Orca's
 table commands do not work, and the columns are in each item's name. Only the rows on screen and the
@@ -648,11 +678,32 @@ first.
 Until step 9 Thunar runs and owns the name, so it is tested on a private bus. Our own name is
 `org.icedtea.Files`.
 
+## Typing a path
+
+Ctrl+L takes `~`, `..`, what is relative to the folder that is open, and `file://` addresses. Every
+sign counts, also a space at the end. A folder whose name is no text, or would show as something
+else, is in the field as its address. A file leads to its folder, with the file selected. If only
+the filter hides it, that is cleared, and if it is a hidden one, the window says so, and Ctrl+H shows and selects it. What is
+not there says so, and the field stays. A disk is asked on a thread of its own, and after the usual
+patience the window says that it does not answer.
+
 ## Settings
 
 In our registry, under `/org/icedtea/files`: places, view and sorting per folder (the last 500),
 column widths, panel, hidden files, window size, mounting by itself. No page in Settings at first:
 all but the last are set by using them, and that one is on Settings' Behavior page.
+
+- A folder that has no view of its own is shown as the nearest one above it that has, or else with
+  icons, by name. So "details" set for `~/Documents` is for all that is in it, until one of those
+  gets another. Only what the user sets is recorded, not each folder that is opened.
+- What is set for a folder that is found to be gone stays: it may be on a disk that is not mounted
+  now, wherever that was. Newer ones push it out, as there are at most 500, and at most 512 KiB of
+  them together. The registry takes 1 MiB as one value.
+- No window waits for the registry. What is set holds in all windows at once, a thread stores it,
+  and if there is no registry yet it is stored when there is one.
+- The user's own places are added and removed by the right-click menu, of a folder, of the one that
+  is open, or of the place. Delete removes the one that has the focus. Reordering them by dragging
+  comes with dragging (step 4b).
 
 ## Memory and time
 
@@ -706,7 +757,7 @@ include tests, the toolkit's part from above, and the packages' files.
 |---|---|---|---|
 | **1a** | **The window of mockup B, on today's widgets.** Listing with `rustix`, sorting, Icons and Details, folders and back, plain breadcrumbs, the standard places, the panel with the picture, status row. One selected item. A small right-click menu | The real program, for looking around | 3 500 |
 | **2** | **Opening files.** `OpenWith` in the compositor, the user's default, the list of kinds that ask first | **Joseph's first look** | 1 500 |
-| **1b** | The GIO thread and watching, the filter, hidden files, the user's own places, settings per folder, breadcrumbs that do not fit, Ctrl+L for folders | | 2 800 |
+| **1b** | Watching, the filter, hidden files, the user's own places, settings per folder, breadcrumbs that do not fit, Ctrl+L for folders | | 2 800 |
 | **3** | **The item core.** The trial first, then 100 000 files, many selected, keys, rubber band, columns, screen reader. The limit goes | Large folders | 6 500 |
 | **4** | **Menus** with icons and submenus, Open with, Properties to read. Then picture thumbnails, and `FileManager1` on a private bus | The design's second page | 5 000 |
 | **5a** | **The engine, first part:** the layer and its faults, names, journal, new folder, rename, trash, put back, undo of these. **Review.** Then these commands in the program, and the trash's view | Writing, with no copy yet | 5 200 |

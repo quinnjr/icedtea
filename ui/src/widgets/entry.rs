@@ -71,6 +71,9 @@ pub trait EntryExt<Msg>: Sized {
     // any same-named trait method at every call site anyway.
     /// `GtkEntry::activate`.
     fn on_activate(self, msg: Msg) -> Self;
+    /// Have all of the text selected whenever this gets the focus, other than by a press in it:
+    /// what is typed then takes its place.
+    fn selects_all(self, on: bool) -> Self;
     /// `GtkEntry::icon-press`, carrying 0 for the left icon and 1 for the right.
     fn on_icon_press(self, f: impl Fn(usize) -> Msg + 'static) -> Self;
 }
@@ -115,6 +118,9 @@ impl<Msg: Clone + 'static> EntryExt<Msg> for View<Msg> {
     fn on_activate(self, msg: Msg) -> Self {
         self.on(EventKind::Activate, Handler::Unit(msg))
     }
+    fn selects_all(self, on: bool) -> Self {
+        self.prop(PropName::SelectsAll, Prop::Bool(on))
+    }
     fn on_icon_press(self, f: impl Fn(usize) -> Msg + 'static) -> Self {
         self.on(EventKind::Selected, Handler::Index(Rc::new(f)))
     }
@@ -134,6 +140,7 @@ pub struct EntryC {
     /// The context menu's popup, while open.
     pub menu: Option<PopupKey>,
     editable: bool,
+    selects_all: bool,
     pointer: PointerState,
     /// M6 drag-and-drop: an `Entry` can offer its text as a source and accept
     /// a drop when the view opts in (the shared helper, deviation M6-D2).
@@ -252,6 +259,7 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
             progress,
             menu: None,
             editable: props.bool(PropName::Editable, true),
+            selects_all: props.bool(PropName::SelectsAll, false),
             pointer: PointerState::default(),
             dnd: DndState::default(),
         };
@@ -269,6 +277,9 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 self.edit.placeholder = text.to_string();
             }
             (PropName::Editable, Prop::Bool(on)) => self.editable = *on,
+            (PropName::SelectsAll, _) => {
+                self.selects_all = matches!(value, Prop::Bool(true));
+            }
             (PropName::EnableUndo, _) => {
                 self.edit
                     .undo
@@ -367,6 +378,12 @@ impl<Msg: Clone + 'static> Controller<Msg> for EntryC {
                 self.edit.anchor = None;
                 cx.handled = true;
             }
+        }
+        if let Event::FocusIn { cause } = ev
+            && self.selects_all
+            && *cause != crate::window::focus::FocusCause::Pointer
+        {
+            self.edit.select_all();
         }
         // An IME session follows the focus; composition applies to the
         // shared engine. See `TextEditState::ime_event`.
@@ -527,6 +544,33 @@ mod tests {
         let (enable, sync, _) = ime_cmds(cx.cmds);
         assert!(enable, "FocusIn must enable IME, saw {:?}", cx.cmds);
         assert!(sync, "FocusIn must sync surrounding, saw {:?}", cx.cmds);
+    }
+
+    /// What is typed in a field that is gone to takes the place of what was there, if the field is
+    /// to have it so. A press in it places the caret.
+    // Mutation checks: select it with a press too; select it in every field.
+    #[test]
+    fn a_field_that_is_gone_to_has_its_text_selected() {
+        for (selects, cause, is_selected) in [
+            (true, FocusCause::Programmatic, true),
+            (true, FocusCause::Keyboard, true),
+            (true, FocusCause::Pointer, false),
+            (false, FocusCause::Keyboard, false),
+        ] {
+            let mut props = Props::default();
+            props.set(PropName::Text, Prop::Str("hi".into()));
+            props.set(PropName::SelectsAll, Prop::Bool(selects));
+            let mut hx = Headless::new();
+            let built = build_widget::<String>(Kind::Entry, &props);
+            let mut c = built.controller;
+            let mut cx = hx.event_cx::<String>(&built.node);
+            c.on_event(&Event::FocusIn { cause }, &mut cx);
+            let has = built
+                .node
+                .descendants()
+                .any(|node| &*node.name() == "selection");
+            assert_eq!(has, is_selected, "{selects} {cause:?}");
+        }
     }
 
     /// A popup that closes gives the keyboard back to its window, whose entry

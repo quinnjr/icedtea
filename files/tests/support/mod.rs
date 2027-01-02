@@ -72,23 +72,7 @@ impl Files {
             config.appearance.color_scheme = scheme;
             config.save(&registry).expect("saved");
         }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_icedtea-files"));
-        if tells {
-            command.env("ICEDTEA_PROBE_REPORT", dir.path().join("report"));
-        }
-        let child = command
-            .env("HOME", &home)
-            .env("WAYLAND_DISPLAY", &compositor.socket)
-            .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
-            .env("XDG_CONFIG_HOME", dir.path())
-            .env("XDG_DATA_HOME", dir.path())
-            .env("ICEDTEA_REGISTRY_DB", &db)
-            .env("DBUS_SESSION_BUS_ADDRESS", bus)
-            .env_remove("ICEDTEA_UI_THEME")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("it starts");
+        let child = program(dir.path(), bus, compositor, tells);
         let screen = compositor.output_size();
         let mut files = Self {
             child,
@@ -100,6 +84,59 @@ impl Files {
         };
         files.find(compositor);
         files
+    }
+
+    /// Close the window, with which the program ends.
+    pub fn close(&mut self, compositor: &Compositor) {
+        // The button of the title bar, which is above what is the program's own.
+        let width = compositor.snapshot().windows[0].geometry.width as f32;
+        self.click_at((width - 20.0, -14.0), LEFT, 1);
+        let ended = until("end", || self.child.try_wait().expect("a child"));
+        assert!(ended.success(), "{ended}");
+    }
+
+    /// Start it again, with the home and the settings as they are now.
+    pub fn again(&mut self, compositor: &Compositor) {
+        let _ = std::fs::remove_file(self.dir.path().join("report"));
+        let bus = icedtea_harness::NO_SUCH_BUS;
+        self.child = program(self.dir.path(), bus, compositor, true);
+        self.find(compositor);
+    }
+
+    /// Press `key` while `with` is held.
+    pub fn chord(&mut self, with: u32, key: u32) {
+        self.keyboard.key_down(with);
+        self.keyboard.key_press(key);
+        self.keyboard.key_up(with);
+    }
+
+    /// Type this on a keyboard of the US.
+    pub fn type_text(&mut self, text: &str) {
+        const SHIFT: u32 = 42;
+        const ROWS: [(u32, &str); 4] = [
+            (2, "1234567890-="),
+            (16, "qwertyuiop[]"),
+            (30, "asdfghjkl;'`"),
+            (44, "zxcvbnm,./"),
+        ];
+        for c in text.chars() {
+            let (plain, is_shifted) = match c {
+                '~' => ('`', true),
+                c => (c.to_ascii_lowercase(), c.is_ascii_uppercase()),
+            };
+            let on = ROWS
+                .iter()
+                .find_map(|(first, row)| Some(first + row.find(plain)? as u32));
+            let key = match plain {
+                ' ' => 57,
+                _ => on.unwrap_or_else(|| panic!("no key for {c:?}")),
+            };
+            match is_shifted {
+                true => self.chord(SHIFT, key),
+                false => self.keyboard.key_press(key),
+            }
+            self.keyboard.pump();
+        }
     }
 
     /// Where its window is by now.
@@ -202,6 +239,27 @@ impl Files {
         let tasks = std::fs::read_dir(tasks).expect("it runs").flatten();
         Duration::from_nanos(tasks.filter_map(of).sum())
     }
+}
+
+/// The program, whose home is in `dir`, and its settings beside that.
+fn program(dir: &Path, bus: &str, compositor: &Compositor, tells: bool) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_icedtea-files"));
+    if tells {
+        command.env("ICEDTEA_PROBE_REPORT", dir.join("report"));
+    }
+    command
+        .env("HOME", dir.join("home"))
+        .env("WAYLAND_DISPLAY", &compositor.socket)
+        .env("XDG_RUNTIME_DIR", icedtea_harness::runtime_dir())
+        .env("XDG_CONFIG_HOME", dir)
+        .env("XDG_DATA_HOME", dir)
+        .env("ICEDTEA_REGISTRY_DB", dir.join("registry.redb"))
+        .env("DBUS_SESSION_BUS_ADDRESS", bus)
+        .env_remove("ICEDTEA_UI_THEME")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("it starts")
 }
 
 /// What `look` finds, once it does.

@@ -36,6 +36,9 @@ use crate::scale::{Scale, in_pixels};
 /// `<image>`s, either of which may be another `-gtk-scaled()`.
 pub(crate) const MAX_ICON_NESTING: u8 = 8;
 
+/// The icon that says what is chosen, as in a menu. It has a shape that stands in for it.
+const TICK: &str = "object-select-symbolic";
+
 /// The icon's box size in the allocation's units.
 ///
 /// `-gtk-icon-size` when the style declares one, else the largest square
@@ -139,6 +142,9 @@ fn resolve_inner(
     match icon {
         IconRef::Theme { name } => {
             let symbolic = wants_symbolic(style, name);
+            if **name == *TICK {
+                return cx.icons.render_own(name, size, scale, symbolic, palette);
+            }
             cx.icons.render(name, size, scale, symbolic, palette)
         }
         IconRef::File { path } => {
@@ -361,6 +367,11 @@ pub fn paint_icon(
         return;
     };
     let Some(image) = resolve_icon(icon, size, style, cx) else {
+        // What is chosen is not to look as if it were not, as long as the disk takes or if the
+        // theme has no icon for it.
+        if matches!(icon, IconRef::Theme { name } if **name == *TICK) {
+            paint_builtin(canvas, Builtin::Check, rect, style, cx);
+        }
         return;
     };
     in_pixels(canvas, |canvas, scale| {
@@ -615,7 +626,7 @@ pub fn paint_icon_source(
 
 #[cfg(test)]
 mod tests {
-    use super::{icon_size_px, paint_icon, resolve_icon};
+    use super::{TICK, icon_size_px, paint_icon, resolve_icon};
     use crate::css::cascade::CompiledSheet;
     use crate::css::computed::{ComputedStyle, ResolveEnv};
     use crate::css::node::Node;
@@ -681,6 +692,101 @@ mod tests {
         IconRef::Theme {
             name: Rc::from(name),
         }
+    }
+
+    const AGES: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Icons that a helper draws by this script, and what tells of new ones. In the directory of
+    /// the helper there is `whole`, which is an icon of 16 px that is full.
+    fn helped(script: &str) -> (tempfile::TempDir, IconTheme, std::sync::mpsc::Receiver<()>) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("a directory");
+        // All of it in the first colour.
+        let mut whole = vec![4];
+        whole.extend(1_u64.to_le_bytes());
+        for _ in 0..16 * 16 {
+            whole.extend([255, 0, 0, 0, 0, 0, 0, 255]);
+        }
+        std::fs::write(dir.path().join("whole"), whole).expect("written");
+        let program = dir.path().join("helper");
+        std::fs::write(&program, script).expect("a helper");
+        let may_run = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&program, may_run).expect("it may run");
+        crate::icons::helper::install(crate::icons::helper::Helper::new(&program));
+        let (news, heard) = std::sync::mpsc::channel();
+        let mut icons = IconTheme::from_env();
+        icons.on_change(move || {
+            let _ = news.send(());
+        });
+        (dir, icons, heard)
+    }
+
+    /// How many pixels the icon of this name has of 256.
+    fn inked(icons: &mut IconTheme, name: &str) -> usize {
+        let sheet = CompiledSheet::compile("image { color: #ff0000 }");
+        let env = ResolveEnv::default();
+        let node = Node::new("image");
+        let style = ComputedStyle::resolve_chain(&sheet, &node, &env, &mut MatchCx::new());
+        let mut cx = PaintCx {
+            env: &env,
+            colors: &sheet.colors,
+            fonts: &mut FontDatabase::probe_only(),
+            images: &mut ImageCache::new(),
+            icons,
+            text: None,
+        };
+        let mut surface = Surface::new_raster_n32_premul(16, 16).expect("surface");
+        let (icon, rect) = (theme_icon(name), Rect::new(0.0, 0.0, 16.0, 16.0));
+        paint_icon(&mut surface.canvas(), &icon, rect, &style, &mut cx);
+        let all = (0..16).flat_map(|y| (0..16).map(move |x| (x, y)));
+        let all = all.map(|(x, y)| pixel(&surface, x, y));
+        all.filter(|pixel| pixel.red() > 128 && pixel.green() == 0)
+            .count()
+    }
+
+    /// What is chosen is marked as long as the icon for it is on its way, and has that once it is
+    /// there. In place of any other there is nothing.
+    // Mutation checks: have nothing in its place; have the shape in place of each icon, or keep it.
+    #[test]
+    fn a_tick_does_not_wait_for_the_disk() {
+        // It has nothing to say until the answer can be read.
+        let script = "#!/bin/sh\ncat > /dev/null\nexec cat \"${0%/*}/answer\"\n";
+        let (dir, mut icons, heard) = helped(script);
+        // Before the first try, and after it.
+        for _ in 0..2 {
+            let tick = inked(&mut icons, TICK);
+            assert!((10..100).contains(&tick), "{tick}");
+            assert_eq!(inked(&mut icons, "folder-symbolic"), 0);
+            heard.recv_timeout(AGES).expect("late");
+        }
+        let at = |name| dir.path().join(name);
+        std::fs::rename(at("whole"), at("answer")).expect("there");
+        while inked(&mut icons, TICK) != 16 * 16 {
+            heard.recv_timeout(AGES).expect("the icon");
+        }
+    }
+
+    /// Nor does it become the sign for an icon that is missing, or one of a wider meaning, if there
+    /// is a last word on it and that is no: other icons do.
+    // Mutation check: look for it as for any other.
+    #[test]
+    fn a_tick_that_is_not_there_is_still_one() {
+        let script = "#!/bin/sh\ncase $(tr -d '\\000') in\n\
+             *object-select*|*folder*) printf '\\2\\0\\0\\0\\0\\0\\0\\0\\0';;\n\
+             *) exec cat \"${0%/*}/whole\";;\nesac\n";
+        let (_dir, mut icons, heard) = helped(script);
+        let mut tick = || {
+            let tick = inked(&mut icons, TICK);
+            assert!((10..100).contains(&tick), "{tick}");
+            inked(&mut icons, "folder-symbolic")
+        };
+        while tick() != 16 * 16 {
+            heard.recv_timeout(AGES).expect("the sign");
+        }
+        while !crate::icons::all_drawn() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(tick(), 16 * 16);
     }
 
     // `-gtk-icontheme(document-open)` at 16px is the fixture's red PNG.

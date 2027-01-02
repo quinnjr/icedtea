@@ -35,6 +35,7 @@ mod held;
 #[cfg(test)]
 mod sharp;
 mod tooltip;
+mod waits;
 
 pub use frame::Painting;
 use frame::{Look, Shown, lay_out_surfaces};
@@ -822,6 +823,7 @@ struct Runtime<Msg> {
     queue: VecDeque<Msg>,
     cmds: Vec<Cmd<Msg>>,
     timers: Vec<(Duration, Rc<dyn Fn() -> Msg>)>,
+    waits: waits::Waits<Msg>,
     images: ImageCache,
     env: ResolveEnv,
     painting: Painting,
@@ -1521,6 +1523,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             queue: VecDeque::new(),
             cmds: Vec::new(),
             timers: Vec::new(),
+            waits: waits::Waits::default(),
             images: ImageCache::new(),
             env: ResolveEnv::default(),
             painting: self.painting,
@@ -1580,6 +1583,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             // The same drain, at the same point: an ingress test needs no
             // compositor (M5-D2 §5).
             drain_inbox(&self, &mut rt);
+            rt.queue.extend(rt.waits.all_seen());
             let mut capture = false;
             match step {
                 ScriptStep::Capture => capture = true,
@@ -1613,6 +1617,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 }
                 ScriptStep::Message(msg) => rt.queue.push_back(msg),
                 ScriptStep::Event(ev) => {
+                    rt.waits.on_input(&ev, clock.now());
                     tooltip::on_input(&mut rt, &ev, clock.now());
                     if let InputEvent::PopupDone(key) = &ev {
                         close_popup(&mut rt, *key);
@@ -1655,6 +1660,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                         fired.into_iter().map(|(_, f)| f).collect()
                     };
                     rt.queue.extend(due.iter().map(|f| f()));
+                    let is_held = is_held(&rt);
+                    rt.queue.extend(rt.waits.now_still(now, is_held));
                     let ticked = tick_surfaces(
                         &mut rt,
                         now,
@@ -3413,6 +3420,8 @@ fn drain<M: 'static, Msg: Clone + 'static>(
     {
         match cmd {
             Cmd::After(delay, f) => rt.timers.push((now + delay, f)),
+            Cmd::WhenSeen(f) => rt.waits.until_seen(f),
+            Cmd::WhenStill(wait, f) => rt.waits.until_still(wait, f),
             Cmd::Copy(text) => clipboard.copy(&text, clipboard.serial()),
             Cmd::Paste(f) => {
                 let value = clipboard.paste(PASTE_WITHIN, MAX_OFFER_BYTES);
@@ -3493,6 +3502,11 @@ fn drain<M: 'static, Msg: Clone + 'static>(
         }
     }
     unhandled
+}
+
+/// Whether a button is down, or something is dragged.
+fn is_held<Msg>(rt: &Runtime<Msg>) -> bool {
+    rt.grab.is_held() || rt.dnd.is_some()
 }
 
 /// The shortest of the three things that could want the next frame.
@@ -3788,6 +3802,7 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             queue: VecDeque::new(),
             cmds: Vec::new(),
             timers: Vec::new(),
+            waits: waits::Waits::default(),
             images: ImageCache::new(),
             env: ResolveEnv::default(),
             painting: self.painting,
@@ -3880,6 +3895,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 &rt.timers,
                 now,
             );
+            let still = rt.waits.next_still(now, is_held(&rt));
+            wait = [wait, still].into_iter().flatten().min();
             if has_moved {
                 let left = writes_until.saturating_sub(now);
                 wait = Some(wait.map_or(left, |wait| wait.min(left)));
@@ -3919,6 +3936,10 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             }
 
             held::place_popups(&mut rt, &window);
+            for event in &events {
+                let seen = rt.waits.on_input(event, clock.now());
+                rt.queue.extend(seen);
+            }
             let mut is_written = false;
             backlog.extend(events);
             while let Some(event) = backlog.pop_front() {
@@ -4001,6 +4022,8 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
                 fired.into_iter().map(|(_, f)| f()).collect()
             };
             rt.queue.extend(due);
+            let is_held = is_held(&rt);
+            rt.queue.extend(rt.waits.now_still(now, is_held));
 
             let is_told = rt.queue.is_empty() && rt.owed.is_empty();
             if !(backlog.is_empty() && is_told && rt.cmds.is_empty()) {
@@ -4280,6 +4303,13 @@ impl<M: 'static, Msg: Clone + 'static> App<M, Msg> {
             pump.settle |= rt.shown.owed || rt.popups.iter().any(|popup| popup.shown.owed);
 
             tooltip::update(&mut rt, &mut window, &mut look)?;
+
+            if rt.waits.wants_frame() && committed {
+                if !painted.contains(&SurfaceTarget::Window) {
+                    window.ask_for_frame()?;
+                }
+                rt.waits.frame_committed();
+            }
 
             last_paint = clock.now();
             // The callback of one that was not painted never comes.
@@ -4770,6 +4800,7 @@ mod tests {
             queue: VecDeque::new(),
             cmds: Vec::new(),
             timers: Vec::new(),
+            waits: waits::Waits::default(),
             images: ImageCache::new(),
             env: ResolveEnv::default(),
             painting: Painting::Changes,

@@ -487,6 +487,8 @@ pub(crate) fn mark_overlay_children(node: &Node) {
 #[derive(Clone)]
 struct RowBinding {
     text: Rc<str>,
+    /// Whether the text ends with "…" where there is no room for all of it. See [`set_name`].
+    is_shortened: bool,
     /// What a pooled row or cell shows of the model.
     index: Option<usize>,
     classes: Rc<[Rc<str>]>,
@@ -508,6 +510,7 @@ impl Default for RowBinding {
     fn default() -> Self {
         Self {
             text: Rc::from(""),
+            is_shortened: false,
             index: None,
             classes: Rc::from(&[][..]),
             icon: None,
@@ -664,6 +667,17 @@ pub(crate) fn set_text(node: &Node, text: &str) {
     });
 }
 
+/// [`set_text`], for a text of any length, as a name is: it ends with "…" where there is no room
+/// for all of it.
+pub(crate) fn set_name(node: &Node, text: &str) {
+    ROW_BINDING.with(|m| {
+        let mut m = m.borrow_mut();
+        let entry = m.entry_mut(node);
+        entry.text = Rc::from(text);
+        entry.is_shortened = true;
+    });
+}
+
 /// A pooled row's currently-bound text, or empty if never bound.
 #[must_use]
 pub(crate) fn text_of(node: &Node) -> Rc<str> {
@@ -672,7 +686,12 @@ pub(crate) fn text_of(node: &Node) -> Rc<str> {
         .unwrap_or_else(|| Rc::from(""))
 }
 
-/// A pooled row's text, shaped in `node`'s own resolved style.
+/// What a text may be wider than its room before it is shortened: a box is on whole pixels, and may
+/// have lost a part of one.
+const TOO_WIDE: f32 = 1.0;
+
+/// A pooled row's text, shaped in `node`'s own resolved style: as much of a [name](set_name) as
+/// there is in `room`.
 ///
 /// The shaping half of [`measure_row`]/[`paint_row`]. `FontDatabase::shape`
 /// is itself cached on the same key, so calling this once per measure and
@@ -680,8 +699,10 @@ pub(crate) fn text_of(node: &Node) -> Rc<str> {
 fn shaped_row(
     node: &Node,
     computed: &crate::css::computed::ComputedStyle,
+    room: Option<f32>,
     fonts: &mut crate::text::FontDatabase,
 ) -> Option<(crate::text::TextStyle, Rc<crate::text::ShapedText>)> {
+    use crate::text::{Ellipsize, TextLayout, WrapMode};
     let text = text_of(node);
     // A row of a model has a line also if there is nothing on it.
     if text.is_empty() && row_index_of(node).is_none() {
@@ -690,6 +711,15 @@ fn shaped_row(
     let style = crate::text::TextStyle::from_computed(computed);
     let face = fonts.match_face(&style.query())?;
     let shaped = fonts.shape(&style.shape_key(&text, &face));
+    let is_shortened =
+        || ROW_BINDING.with(|m| m.borrow().get(node).is_some_and(|b| b.is_shortened));
+    let room = room.filter(|room| shaped.metrics.width > room + TOO_WIDE && is_shortened());
+    let Some(room) = room else {
+        return Some((style, shaped));
+    };
+    let (wrap, end) = (WrapMode::None, Ellipsize::End);
+    let short = TextLayout::build(&text, &style, fonts, Some(room), wrap, end).display_line(0);
+    let shaped = fonts.shape(&style.shape_key(&short, &face));
     Some((style, shaped))
 }
 
@@ -717,7 +747,7 @@ pub(crate) fn pooled_extent(
 ) -> Option<(f32, f32)> {
     let style = styles.get(&crate::view::node_addr(node))?;
     let min = style.min_size((0.0, 0.0));
-    let text = shaped_row(node, style, fonts).map_or((0.0, 0.0), |(font, shaped)| {
+    let text = shaped_row(node, style, None, fonts).map_or((0.0, 0.0), |(font, shaped)| {
         (shaped.metrics.width, row_line(node, &font, &shaped))
     });
     let [pad_top, pad_right, pad_bottom, pad_left] = style.padding(0.0);
@@ -803,7 +833,7 @@ pub(crate) fn measure_row(
             available.1.map_or(ICON_PX, |cap| ICON_PX.min(cap)),
         ));
     }
-    let (style, shaped) = shaped_row(node, computed, cx.fonts)?;
+    let (style, shaped) = shaped_row(node, computed, None, cx.fonts)?;
     let width = shaped.metrics.width;
     let height = row_line(node, &style, &shaped);
     Some((
@@ -853,7 +883,7 @@ pub(crate) fn paint_row(
             drew = true;
         }
     }
-    if let Some((_, shaped)) = shaped_row(node, style, cx.fonts) {
+    if let Some((_, shaped)) = shaped_row(node, style, Some(alloc.content_box.width), cx.fonts) {
         let mut content = alloc.content_box;
         if row_index_of(node).is_some() {
             content.y += crate::paint::text::as_if_plain(&shaped, content.height);
@@ -871,7 +901,7 @@ pub(crate) fn row_ink(
     style: &crate::css::computed::ComputedStyle,
     fonts: &mut crate::text::FontDatabase,
 ) -> crate::layout::Rect {
-    let Some((_, shaped)) = shaped_row(node, style, fonts) else {
+    let Some((_, shaped)) = shaped_row(node, style, Some(content.width), fonts) else {
         return content;
     };
     // The text is somewhere in the box, or past either end of it.
